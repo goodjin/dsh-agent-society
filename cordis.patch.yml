@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-agent-society
+      name: '@goodjin2/dsh-agent-society'
+    - id: dsh-agent-society-tools
+      name: '@goodjin2/dsh-agent-society/tools'
+    - id: dsh-agent-society-ui
+      name: '@goodjin2/dsh-agent-society/ui'

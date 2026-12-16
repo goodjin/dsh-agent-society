@@ -1,0 +1,131 @@
+/**
+ * 测试装配：内存文件系统 + 三个存储 + 假宿主（subagents）。
+ * 宿主调用一律走 fake，不拉真实宿主。
+ */
+
+import { createAgentRegistry } from '../../src/society/agent-registry.ts'
+import { createRoleStore } from '../../src/society/role-store.ts'
+import {
+  createSessionLifecycle,
+  type SessionLifecycle,
+  type SubagentsFace,
+} from '../../src/society/session-lifecycle.ts'
+import { createTaskLedger } from '../../src/society/task-ledger.ts'
+import { buildSocietyTools, type ToolDefinition } from '../../src/society/tools.ts'
+import type { AgentRegistry, RoleStore, TaskLedger } from '../../src/society/types.ts'
+import { MemoryFs } from './memory-fs.ts'
+
+export const DATA_DIR = '/data'
+
+export type StartSpec = Parameters<SubagentsFace['startActivation']>[0]
+
+export interface SentMessage {
+  sender: unknown
+  childId: string
+  content: string
+  signal: AbortSignal
+}
+
+/** 假宿主子代理服务：记录每次调用，可注入失败与回调。 */
+export class FakeSubagents implements SubagentsFace {
+  readonly activations: StartSpec[] = []
+  readonly messages: SentMessage[] = []
+  /** startActivation 调用时执行（在存储读写之后、返回回执之前）。 */
+  onStart: (spec: StartSpec) => void | Promise<void> = () => {}
+  startError: Error | undefined
+  /** 伪造回执里的 childId（默认原样回显）。 */
+  echoChildId: ((spec: StartSpec) => string) | undefined
+  /** 伪造回执里的 result（默认没有）。 */
+  resultFactory: (() => Promise<unknown>) | undefined
+  sendError: Error | undefined
+  private messageSeq = 0
+
+  async startActivation(spec: StartSpec): Promise<{ childId: string; result?: Promise<unknown> }> {
+    this.activations.push(spec)
+    await this.onStart(spec)
+    if (this.startError !== undefined) throw this.startError
+    const result = this.resultFactory?.()
+    return {
+      childId: this.echoChildId?.(spec) ?? spec.childId,
+      ...(result === undefined ? {} : { result }),
+    }
+  }
+
+  async sendMessage(
+    sender: unknown,
+    targetId: string,
+    content: Array<{ type: 'text'; text: string }>,
+    options: { signal: AbortSignal },
+  ): Promise<string> {
+    this.messages.push({
+      sender,
+      childId: targetId,
+      content: content.map((block) => block.text).join(''),
+      signal: options.signal,
+    })
+    if (this.sendError !== undefined) throw this.sendError
+    this.messageSeq += 1
+    return `msg-${this.messageSeq}`
+  }
+}
+
+export interface Harness {
+  fs: MemoryFs
+  tasks: TaskLedger
+  roles: RoleStore
+  agents: AgentRegistry
+  host: FakeSubagents
+  lifecycle: SessionLifecycle
+  tools: ToolDefinition[]
+  tool(name: string): ToolDefinition
+  /** 工具执行上下文：宿主传入的调用方会话。 */
+  exec: { agent: { id: string }; signal?: AbortSignal }
+  indexPath: string
+  shardPath(taskId: string): string
+}
+
+export function createHarness(): Harness {
+  const fs = new MemoryFs()
+  let taskSeq = 0
+  const tasks = createTaskLedger(DATA_DIR, {
+    fs,
+    uuid: () => `task-${String(++taskSeq).padStart(4, '0')}`,
+    now: () => 1_700_000_000_000 + taskSeq,
+  })
+  const roles = createRoleStore(DATA_DIR, { fs })
+  const agents = createAgentRegistry(DATA_DIR, { fs, now: () => 1_700_000_000_000 + taskSeq })
+  const host = new FakeSubagents()
+  const lifecycle = createSessionLifecycle({ subagents: () => host })
+  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle })
+  return {
+    fs,
+    tasks,
+    roles,
+    agents,
+    host,
+    lifecycle,
+    tools,
+    tool(name) {
+      const found = tools.find((definition) => definition.name === name)
+      if (found === undefined) throw new Error(`工具不存在: ${name}`)
+      return found
+    },
+    exec: { agent: { id: 'parent-session' } },
+    indexPath: `${DATA_DIR}/agents-index.json`,
+    shardPath: (taskId) => `${DATA_DIR}/tasks/${taskId}/agents.json`,
+  }
+}
+
+/** 建一个任务和一个角色，返回两者的 id。 */
+export async function seedTaskAndRole(
+  h: Harness,
+  role: { name?: string; description?: string; promptBody?: string } = {},
+): Promise<{ taskId: string; roleId: string }> {
+  const task = await h.tasks.create({ title: '实现登录接口', goal: '登录接口可用且有测试' })
+  const created = await h.roles.create({
+    name: role.name ?? '编码员',
+    description: role.description ?? '按规格写代码并自测',
+    promptBody: role.promptBody ?? '按任务说明实现。\n\n写完自测，报告先说结论。',
+  })
+  return { taskId: task.id, roleId: created.id }
+}

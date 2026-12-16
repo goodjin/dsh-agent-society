@@ -1,0 +1,50 @@
+{
+  "name": "@goodjin2/dsh-agent-society",
+  "version": "0.1.0",
+  "description": "DSH Agent Society：任务 → 角色 → 成员会话的编排插件（M1 宿主侧最小闭环）",
+  "type": "module",
+  "main": "./dist/entry.js",
+  "types": "./src/entry.ts",
+  "exports": {
+    ".": {
+      "types": "./src/entry.ts",
+      "default": "./dist/entry.js"
+    },
+    "./tools": {
+      "types": "./src/tools.ts",
+      "default": "./dist/tools.js"
+    },
+    "./ui": {
+      "types": "./src/ui.ts",
+      "default": "./dist/ui.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "dist",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json",
+    "test": "vitest run"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "@types/node": "^24.0.0",
+    "tsdown": "^0.15.0",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4"
+  },
+  "license": "MIT"
+}

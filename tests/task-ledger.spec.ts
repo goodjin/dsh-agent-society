@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest'
+
+import { createTaskLedger } from '../src/society/task-ledger.ts'
+import { MemoryFs } from './helpers/memory-fs.ts'
+
+const DIR = '/data'
+const TASK_PATH = '/data/tasks/task-1/task.json'
+const TEMPLATE_PATH = '/data/tasks/task-1/context-template.md'
+
+function ledger(fs: MemoryFs) {
+  return createTaskLedger(DIR, { fs, uuid: () => 'task-1', now: () => 1_700_000_000_000 })
+}
+
+describe('TaskLedger', () => {
+  it('建任务：落盘 task.json 并建 workspace 目录', async () => {
+    const fs = new MemoryFs()
+    const task = await ledger(fs).create({ title: '  实现\n登录  ', goal: '  接口可用  ' })
+
+    expect(task).toMatchObject({
+      id: 'task-1',
+      title: '实现 登录',
+      goal: '接口可用',
+      status: 'open',
+      contextVersion: 1,
+      workspace: '/data/tasks/task-1/workspace',
+    })
+    expect(fs.json(TASK_PATH)).toMatchObject({ id: 'task-1', status: 'open' })
+    expect(fs.dirs.has('/data/tasks/task-1/workspace')).toBe(true)
+  })
+
+  it('读不到的任务抛 NOT_FOUND；路径穿越的任务 ID 被拒', async () => {
+    const tasks = ledger(new MemoryFs())
+    await expect(tasks.read('task-9')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(tasks.read('../../etc/passwd')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+  })
+
+  it('坏记录：read 抛 CORRUPT_RECORD，list 跳过它', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G' })
+    fs.files.set(TASK_PATH, '{ not json')
+
+    await expect(tasks.read('task-1')).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
+    expect(await tasks.list()).toEqual([])
+  })
+
+  it('原子写：rename 失败时旧文件完好、不留临时文件', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G' })
+    const before = fs.files.get(TASK_PATH)
+
+    fs.failRename = () => true
+    await expect(tasks.close('task-1')).rejects.toMatchObject({ code: 'IO_ERROR' })
+
+    expect(fs.files.get(TASK_PATH)).toBe(before)
+    expect(fs.tempFiles()).toEqual([])
+    fs.failRename = undefined
+    expect((await tasks.read('task-1')).status).toBe('open')
+  })
+
+  it('关闭任务幂等', async () => {
+    const tasks = ledger(new MemoryFs())
+    await tasks.create({ title: 'A', goal: 'G' })
+    expect((await tasks.close('task-1')).status).toBe('closed')
+    expect((await tasks.close('task-1')).status).toBe('closed')
+  })
+
+  it('上下文模板：内容确有变化才 bump 版本', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G' })
+
+    expect((await tasks.writeContextTemplate('task-1', '接口契约 v1')).contextVersion).toBe(2)
+    expect((await tasks.writeContextTemplate('task-1', '接口契约 v1')).contextVersion).toBe(2)
+    expect((await tasks.writeContextTemplate('task-1', '接口契约 v2')).contextVersion).toBe(3)
+    expect(await tasks.readContextTemplate('task-1')).toBe('接口契约 v2')
+    expect(fs.files.get(TEMPLATE_PATH)).toBe('接口契约 v2')
+  })
+
+  it('公共段：同版本两次渲染逐字节一致，第二次不重读模板', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.writeContextTemplate('task-1', '接口契约：POST /login')
+
+    const first = await tasks.sharedContext('task-1')
+    const templateReads = fs.reads.filter((path) => path === TEMPLATE_PATH).length
+    const second = await tasks.sharedContext('task-1')
+
+    expect(second.text).toBe(first.text)
+    expect(second.contextVersion).toBe(first.contextVersion)
+    expect(first.text).toContain('接口契约：POST /login')
+    expect(fs.reads.filter((path) => path === TEMPLATE_PATH).length).toBe(templateReads)
+
+    // 模板变了（版本 bump）才重新渲染。
+    await tasks.writeContextTemplate('task-1', '接口契约：POST /login（改）')
+    const third = await tasks.sharedContext('task-1')
+    expect(third.contextVersion).toBe(first.contextVersion + 1)
+    expect(third.text).toContain('接口契约：POST /login（改）')
+  })
+})
