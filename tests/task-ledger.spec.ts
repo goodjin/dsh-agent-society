@@ -14,7 +14,7 @@ function ledger(fs: MemoryFs) {
 describe('TaskLedger', () => {
   it('建任务：落盘 task.json 并建 workspace 目录', async () => {
     const fs = new MemoryFs()
-    const task = await ledger(fs).create({ title: '  实现\n登录  ', goal: '  接口可用  ' })
+    const task = await ledger(fs).create({ title: '  实现\n登录  ', goal: '  接口可用  ', rootSessionId: 'parent-session' })
 
     expect(task).toMatchObject({
       id: 'task-1',
@@ -37,7 +37,7 @@ describe('TaskLedger', () => {
   it('坏记录：read 抛 CORRUPT_RECORD，list 跳过它', async () => {
     const fs = new MemoryFs()
     const tasks = ledger(fs)
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
     fs.files.set(TASK_PATH, '{ not json')
 
     await expect(tasks.read('task-1')).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
@@ -47,7 +47,7 @@ describe('TaskLedger', () => {
   it('原子写：rename 失败时旧文件完好、不留临时文件', async () => {
     const fs = new MemoryFs()
     const tasks = ledger(fs)
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
     const before = fs.files.get(TASK_PATH)
 
     fs.failRename = () => true
@@ -61,7 +61,7 @@ describe('TaskLedger', () => {
 
   it('关闭任务幂等', async () => {
     const tasks = ledger(new MemoryFs())
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
     expect((await tasks.close('task-1')).status).toBe('closed')
     expect((await tasks.close('task-1')).status).toBe('closed')
   })
@@ -69,7 +69,7 @@ describe('TaskLedger', () => {
   it('上下文模板：内容确有变化才 bump 版本', async () => {
     const fs = new MemoryFs()
     const tasks = ledger(fs)
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
 
     expect((await tasks.writeContextTemplate('task-1', '接口契约 v1')).contextVersion).toBe(2)
     expect((await tasks.writeContextTemplate('task-1', '接口契约 v1')).contextVersion).toBe(2)
@@ -81,7 +81,7 @@ describe('TaskLedger', () => {
   it('并发 close 与 writeContextTemplate：读-改-写整段排队，不丢 bump、不把任务改回 open', async () => {
     const fs = new MemoryFs()
     const tasks = ledger(fs)
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
     // close 读到旧记录后停住；写模板此时才进来。两段读-改-写必须一前一后，不能互相覆盖。
     const gate = gateFirstRead(fs, TASK_PATH)
 
@@ -100,7 +100,7 @@ describe('TaskLedger', () => {
   it('公共段：同版本两次渲染逐字节一致，第二次不重读模板', async () => {
     const fs = new MemoryFs()
     const tasks = ledger(fs)
-    await tasks.create({ title: 'A', goal: 'G' })
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
     await tasks.writeContextTemplate('task-1', '接口契约：POST /login')
 
     const first = await tasks.sharedContext('task-1')
@@ -117,5 +117,46 @@ describe('TaskLedger', () => {
     const third = await tasks.sharedContext('task-1')
     expect(third.contextVersion).toBe(first.contextVersion + 1)
     expect(third.text).toContain('接口契约：POST /login（改）')
+  })
+
+  it('老记录（M2 之前：没有 rootSessionId 与 artifacts）照常读出来', async () => {
+    const fs = new MemoryFs()
+    fs.files.set(
+      TASK_PATH,
+      JSON.stringify({
+        id: 'task-1',
+        title: '老任务',
+        goal: 'g',
+        status: 'open',
+        createdAt: 1,
+        contextVersion: 1,
+        workspace: '/data/tasks/task-1/workspace',
+      }),
+    )
+    const task = await ledger(fs).read('task-1')
+    expect(task.rootSessionId).toBeUndefined()
+    expect(task.artifacts).toEqual([])
+    // 两个新字段类型不对时算坏记录。
+    fs.files.set(TASK_PATH, JSON.stringify({ ...task, artifacts: 'task-1-a1' }))
+    await expect(ledger(fs).read('task-1')).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
+  })
+
+  it('建任务必须给 rootSessionId；产物登记排队读-改-写、幂等、拒绝非法 ID', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await expect(
+      tasks.create({ title: 'A', goal: 'G' } as unknown as { title: string; goal: string; rootSessionId: string }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+    const created = await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
+    expect(created).toMatchObject({ rootSessionId: 'parent-session', artifacts: [] })
+    expect(fs.json(TASK_PATH)).toMatchObject({ rootSessionId: 'parent-session', artifacts: [] })
+
+    await tasks.attachArtifact('task-1', 'task-1-a1')
+    await tasks.attachArtifact('task-1', 'task-1-a1')
+    await tasks.attachArtifact('task-1', 'task-1-a2')
+    expect((await tasks.read('task-1')).artifacts).toEqual(['task-1-a1', 'task-1-a2'])
+    await expect(tasks.attachArtifact('task-1', '../x')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(tasks.attachArtifact('task-1', 'a/b')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
   })
 })

@@ -3059,7 +3059,7 @@ function renderSharedContext(task, template) {
 
 //#endregion
 //#region src/society/task-ledger.ts
-const TASKS_DIR = "tasks";
+const TASKS_DIR$1 = "tasks";
 const TASK_FILE = "task.json";
 const TEMPLATE_FILE = "context-template.md";
 const WORKSPACE_DIR = "workspace";
@@ -3070,13 +3070,17 @@ const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 function isTaskId(value) {
 	return TASK_ID_PATTERN.test(value);
 }
-function requireTaskId(value) {
+function requireTaskId$1(value) {
 	if (typeof value !== "string" || !TASK_ID_PATTERN.test(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
 	return value;
 }
+/** 任务记录里的产物 ID：只要是「字母数字与连字符」的安全串，格式由 ArtifactStore 负责。 */
+const ARTIFACT_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9-]{0,80}$/;
 function parseTask(path, value) {
-	const record = value;
-	if (!(record !== null && typeof record === "object" && typeof record.id === "string" && isTaskId(record.id) && typeof record.title === "string" && typeof record.goal === "string" && (record.status === "open" || record.status === "closed") && typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && typeof record.contextVersion === "number" && Number.isInteger(record.contextVersion) && record.contextVersion >= 1 && typeof record.workspace === "string")) throw new SocietyError("CORRUPT_RECORD", `任务记录字段不完整或类型不对: ${path}`);
+	const record = value ?? {};
+	const rootOk = record.rootSessionId === void 0 || typeof record.rootSessionId === "string" && record.rootSessionId !== "";
+	const artifactsOk = record.artifacts === void 0 || Array.isArray(record.artifacts) && record.artifacts.every((id) => typeof id === "string" && id !== "");
+	if (!(record !== null && typeof record === "object" && typeof record.id === "string" && isTaskId(record.id) && typeof record.title === "string" && typeof record.goal === "string" && (record.status === "open" || record.status === "closed") && typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && typeof record.contextVersion === "number" && Number.isInteger(record.contextVersion) && record.contextVersion >= 1 && typeof record.workspace === "string" && rootOk && artifactsOk)) throw new SocietyError("CORRUPT_RECORD", `任务记录字段不完整或类型不对: ${path}`);
 	return {
 		id: record.id,
 		title: record.title,
@@ -3084,7 +3088,9 @@ function parseTask(path, value) {
 		status: record.status,
 		createdAt: record.createdAt,
 		contextVersion: record.contextVersion,
-		workspace: record.workspace
+		workspace: record.workspace,
+		...record.rootSessionId === void 0 ? {} : { rootSessionId: record.rootSessionId },
+		artifacts: record.artifacts === void 0 ? [] : [...record.artifacts]
 	};
 }
 function createTaskLedger(dataDir, deps = {}) {
@@ -3092,7 +3098,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? (() => randomUUID());
 	const enqueue = deps.queue ?? createWriteQueue();
-	const tasksDir = join(dataDir, TASKS_DIR);
+	const tasksDir = join(dataDir, TASKS_DIR$1);
 	const taskDir = (id) => join(tasksDir, id);
 	const taskPath = (id) => join(taskDir(id), TASK_FILE);
 	const templatePath = (id) => join(taskDir(id), TEMPLATE_FILE);
@@ -3102,7 +3108,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	const warned = /* @__PURE__ */ new Set();
 	const writeTask = (task) => atomicWrite(fs, taskPath(task.id), `${JSON.stringify(task, null, 2)}\n`);
 	const readTask = async (taskId) => {
-		const id = requireTaskId(taskId);
+		const id = requireTaskId$1(taskId);
 		const path = taskPath(id);
 		let text;
 		try {
@@ -3120,7 +3126,7 @@ function createTaskLedger(dataDir, deps = {}) {
 		return parseTask(path, parsed);
 	};
 	const readTemplate = async (taskId) => {
-		const id = requireTaskId(taskId);
+		const id = requireTaskId$1(taskId);
 		try {
 			return await fs.readFile(templatePath(id));
 		} catch (error) {
@@ -3132,6 +3138,7 @@ function createTaskLedger(dataDir, deps = {}) {
 		async create(input) {
 			const title = requireText(input.title, "title", TITLE_MAX).replace(/\s+/g, " ");
 			const goal = requireText(input.goal, "goal", GOAL_MAX);
+			const rootSessionId = requireText(input.rootSessionId, "rootSessionId", 160);
 			const id = uuid();
 			if (!isTaskId(id)) throw new SocietyError("INVALID_INPUT", `生成的任务 ID 不合法: ${id}`);
 			const task = {
@@ -3141,7 +3148,9 @@ function createTaskLedger(dataDir, deps = {}) {
 				status: "open",
 				createdAt: now(),
 				contextVersion: 1,
-				workspace: workspacePath(id)
+				workspace: workspacePath(id),
+				rootSessionId,
+				artifacts: []
 			};
 			await fs.mkdirp(task.workspace);
 			await writeTask(task);
@@ -3197,6 +3206,21 @@ function createTaskLedger(dataDir, deps = {}) {
 				};
 				await writeTask(bumped);
 				return bumped;
+			});
+		},
+		async attachArtifact(taskId, artifactId) {
+			const id = requireTaskId$1(taskId);
+			const artifact = requireText(artifactId, "artifactId", 81);
+			if (!ARTIFACT_ID_SAFE.test(artifact)) throw new SocietyError("INVALID_INPUT", `非法产物 ID: ${artifact}`);
+			return enqueue(async () => {
+				const task = await readTask(id);
+				if (task.artifacts.includes(artifact)) return task;
+				const next = {
+					...task,
+					artifacts: [...task.artifacts, artifact]
+				};
+				await writeTask(next);
+				return next;
 			});
 		},
 		async sharedContext(taskId) {
@@ -3381,6 +3405,322 @@ function createAgentRegistry(dataDir, deps = {}) {
 		},
 		async listAll() {
 			return sortBindings(Object.values((await readIndex()).agents));
+		}
+	};
+}
+
+//#endregion
+//#region src/society/artifact-store.ts
+const TASKS_DIR = "tasks";
+const ARTIFACTS_DIR = "artifacts";
+const RECORD_SUFFIX = ".json";
+const NAME_MAX$1 = 200;
+const CATEGORY_MAX = 64;
+const SUMMARY_MAX = 2e3;
+const PATH_MAX = 2e3;
+const DERIVED_FROM_MAX = 200;
+const COMMENT_MAX = 2e3;
+const AGENT_ID_MAX = 160;
+const SEQ_MAX = 999999999;
+/** 产物 ID：<taskId>-a<seq>。taskId 取「最后一个 -a<数字>」之前的部分，挡住路径穿越。 */
+const ARTIFACT_ID_PATTERN = /^([A-Za-z0-9][A-Za-z0-9-]{0,63})-a([1-9][0-9]{0,8})$/;
+function parseArtifactId(value) {
+	const match = ARTIFACT_ID_PATTERN.exec(value);
+	if (match === null) return void 0;
+	return {
+		taskId: match[1],
+		seq: Number(match[2])
+	};
+}
+/** 产物当前版本（版本链的最后一个；每次提交新版本都成为当前版本）。 */
+function currentVersionOf(artifact) {
+	return artifact.versions[artifact.versions.length - 1];
+}
+function requireTaskId(value) {
+	if (typeof value !== "string" || !isTaskId(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
+	return value;
+}
+function requireArtifactId(taskId, value) {
+	const parsed = typeof value === "string" ? parseArtifactId(value) : void 0;
+	if (parsed === void 0) throw new SocietyError("INVALID_INPUT", `非法产物 ID: ${String(value)}`);
+	if (parsed.taskId !== taskId) throw new SocietyError("INVALID_INPUT", `产物 ${value} 不属于任务 ${taskId}`);
+	return value;
+}
+const isNonEmptyString = (value) => typeof value === "string" && value.trim() !== "";
+function checkReview(value) {
+	if (typeof value !== "object" || value === null) return "不是对象";
+	const review = value;
+	if (!isNonEmptyString(review.reviewer)) return "reviewer 缺失";
+	if (review.verdict !== "approve" && review.verdict !== "request_changes") return "verdict 不合法";
+	if (typeof review.at !== "number" || !Number.isFinite(review.at)) return "at 不合法";
+	if (review.comment !== void 0 && typeof review.comment !== "string") return "comment 不合法";
+}
+function checkVersion(value, expected) {
+	if (typeof value !== "object" || value === null) return "不是对象";
+	const version = value;
+	if (version.version !== expected) return `版本号应为 ${expected}`;
+	if (!isNonEmptyString(version.changeSummary)) return "changeSummary 缺失";
+	if (typeof version.createdAt !== "number" || !Number.isFinite(version.createdAt)) return "createdAt 不合法";
+	if (!isNonEmptyString(version.createdByAgentId)) return "createdByAgentId 缺失";
+	if (!isNonEmptyString(version.contentPath)) return "contentPath 缺失";
+	if (version.derivedFrom !== void 0 && !isNonEmptyString(version.derivedFrom)) return "derivedFrom 不合法";
+	if (version.status !== "draft" && version.status !== "approved" && version.status !== "final") return "status 不合法";
+	if (!Array.isArray(version.reviews)) return "reviews 不合法";
+	for (const [index, review] of version.reviews.entries()) {
+		const reason = checkReview(review);
+		if (reason !== void 0) return `reviews[${index}]: ${reason}`;
+	}
+}
+/** 记录形状不对时返回原因；对就返回 undefined。不判断状态机是否自洽。 */
+function checkArtifact(value, fileId) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return "不是对象";
+	const artifact = value;
+	const parsedId = typeof artifact.id === "string" ? parseArtifactId(artifact.id) : void 0;
+	if (parsedId === void 0) return "id 不是合法产物 ID";
+	if (artifact.id !== fileId) return `id（${artifact.id}）与文件名不一致`;
+	if (artifact.taskId !== parsedId.taskId) return "taskId 与产物 ID 前缀不一致";
+	if (!isNonEmptyString(artifact.name)) return "name 缺失";
+	if (!isNonEmptyString(artifact.category)) return "category 缺失";
+	if (!isNonEmptyString(artifact.createdByAgentId)) return "createdByAgentId 缺失";
+	if (!Array.isArray(artifact.versions) || artifact.versions.length === 0) return "versions 为空";
+	for (const [index, version] of artifact.versions.entries()) {
+		const reason = checkVersion(version, index + 1);
+		if (reason !== void 0) return `versions[${index}]: ${reason}`;
+	}
+	if (artifact.currentVersion !== currentVersionOf(artifact).version) return "currentVersion 不是最后一个版本";
+}
+function createArtifactStore(dataDir, deps) {
+	const fs = deps.fs ?? nodeFs();
+	const now = deps.now ?? (() => Date.now());
+	const enqueue = deps.queue ?? createWriteQueue();
+	const ledger = deps.ledger;
+	const artifactsDir = (taskId) => join(dataDir, TASKS_DIR, taskId, ARTIFACTS_DIR);
+	const artifactPath = (taskId, artifactId) => join(artifactsDir(taskId), `${artifactId}${RECORD_SUFFIX}`);
+	const writeArtifact = (artifact) => atomicWrite(fs, artifactPath(artifact.taskId, artifact.id), `${JSON.stringify(artifact, null, 2)}\n`);
+	const readArtifact = async (taskId, artifactId) => {
+		const id = requireArtifactId(taskId, artifactId);
+		const path = artifactPath(taskId, id);
+		let text;
+		try {
+			text = await fs.readFile(path);
+		} catch (error) {
+			if (isEnoent(error)) throw new SocietyError("NOT_FOUND", `产物不存在: ${id}`);
+			throw new SocietyError("IO_ERROR", `读取失败: ${path}`, { cause: error });
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(text);
+		} catch (error) {
+			throw new SocietyError("CORRUPT_RECORD", `产物记录不是合法 JSON: ${path}`, { cause: error });
+		}
+		const reason = checkArtifact(parsed, id);
+		if (reason !== void 0) throw new SocietyError("CORRUPT_RECORD", `产物记录无效（${reason}）: ${path}`);
+		return parsed;
+	};
+	/** 以目录为准扫一遍该任务的产物：读不出来的文件进 problems，不静默消失。 */
+	const scan = async (taskId) => {
+		const dir = artifactsDir(taskId);
+		let names;
+		try {
+			names = await fs.readdir(dir);
+		} catch (error) {
+			if (isEnoent(error)) return {
+				artifacts: [],
+				problems: [],
+				names: /* @__PURE__ */ new Set()
+			};
+			throw new SocietyError("IO_ERROR", `读取失败: ${dir}`, { cause: error });
+		}
+		const result = {
+			artifacts: [],
+			problems: [],
+			names: new Set(names)
+		};
+		for (const name$1 of [...names].sort()) {
+			const id = name$1.endsWith(RECORD_SUFFIX) ? name$1.slice(0, -5) : void 0;
+			const parsed = id === void 0 ? void 0 : parseArtifactId(id);
+			if (id === void 0 || parsed === void 0 || parsed.taskId !== taskId) {
+				result.problems.push({
+					file: name$1,
+					reason: "不是本任务的产物记录文件名"
+				});
+				continue;
+			}
+			try {
+				result.artifacts.push(await readArtifact(taskId, id));
+			} catch (error) {
+				result.problems.push({
+					file: name$1,
+					reason: messageOf$1(error)
+				});
+			}
+		}
+		result.artifacts.sort((a, b) => parseArtifactId(a.id).seq - parseArtifactId(b.id).seq);
+		return result;
+	};
+	const maxSeq = (artifacts) => artifacts.reduce((max, artifact) => Math.max(max, parseArtifactId(artifact.id).seq), 0);
+	const replaceCurrent = (artifact, version) => ({
+		...artifact,
+		versions: [...artifact.versions.slice(0, -1), version],
+		currentVersion: version.version
+	});
+	return {
+		async submit(input, guard) {
+			const taskId = requireTaskId(input.taskId);
+			const name$1 = requireText(input.name, "name", NAME_MAX$1);
+			const category = requireText(input.category, "category", CATEGORY_MAX);
+			const changeSummary = requireText(input.changeSummary, "changeSummary", SUMMARY_MAX);
+			const contentPath = requireText(input.contentPath, "contentPath", PATH_MAX);
+			const derivedFrom = input.derivedFrom === void 0 ? void 0 : requireText(input.derivedFrom, "derivedFrom", DERIVED_FROM_MAX);
+			const agentId = requireText(input.agentId, "agentId", AGENT_ID_MAX);
+			return enqueue(async () => {
+				await ledger.read(taskId);
+				const { artifacts } = await scan(taskId);
+				const existing = artifacts.find((artifact$1) => artifact$1.name === name$1);
+				let artifact;
+				let version;
+				let created = false;
+				if (existing !== void 0) {
+					if (existing.category !== category) throw new SocietyError("CONFLICT", `产物「${name$1}」已登记为分类「${existing.category}」，分类建后不改`);
+					version = {
+						version: currentVersionOf(existing).version + 1,
+						changeSummary,
+						createdAt: now(),
+						createdByAgentId: agentId,
+						contentPath,
+						status: "draft",
+						reviews: [],
+						...derivedFrom === void 0 ? {} : { derivedFrom }
+					};
+					artifact = {
+						...existing,
+						versions: [...existing.versions, version],
+						currentVersion: version.version
+					};
+				} else {
+					const seq = maxSeq(artifacts) + 1;
+					if (seq > SEQ_MAX) throw new SocietyError("CONFLICT", `任务 ${taskId} 的产物序号已用尽`);
+					version = {
+						version: 1,
+						changeSummary,
+						createdAt: now(),
+						createdByAgentId: agentId,
+						contentPath,
+						status: "draft",
+						reviews: [],
+						...derivedFrom === void 0 ? {} : { derivedFrom }
+					};
+					artifact = {
+						id: `${taskId}-a${seq}`,
+						taskId,
+						name: name$1,
+						category,
+						createdByAgentId: agentId,
+						versions: [version],
+						currentVersion: 1
+					};
+					created = true;
+				}
+				await guard?.(artifact, version);
+				await writeArtifact(artifact);
+				if (created) await ledger.attachArtifact(taskId, artifact.id);
+				return {
+					artifact,
+					version,
+					created
+				};
+			});
+		},
+		async review(input, guard) {
+			const taskId = requireTaskId(input.taskId);
+			const artifactId = requireArtifactId(taskId, input.artifactId);
+			const verdict = input.verdict;
+			if (verdict !== "approve" && verdict !== "request_changes") throw new SocietyError("INVALID_INPUT", `verdict 必须是 approve 或 request_changes: ${String(verdict)}`);
+			const comment = input.comment === void 0 ? void 0 : requireText(input.comment, "comment", COMMENT_MAX);
+			const reviewerId = requireText(input.reviewerId, "reviewerId", AGENT_ID_MAX);
+			return enqueue(async () => {
+				await ledger.read(taskId);
+				const artifact = await readArtifact(taskId, artifactId);
+				const version = currentVersionOf(artifact);
+				if (version.status === "final") throw new SocietyError("CONFLICT", `产物「${artifact.name}」当前版本已定稿，不能再评审；要改请提交新版本`);
+				await guard?.(artifact, version);
+				const review = {
+					reviewer: reviewerId,
+					verdict,
+					at: now(),
+					...comment === void 0 ? {} : { comment }
+				};
+				const next = {
+					...version,
+					status: verdict === "approve" ? "approved" : "draft",
+					reviews: [...version.reviews, review]
+				};
+				const nextArtifact = replaceCurrent(artifact, next);
+				await writeArtifact(nextArtifact);
+				return {
+					artifact: nextArtifact,
+					version: next
+				};
+			});
+		},
+		async finalize(input, guard) {
+			const taskId = requireTaskId(input.taskId);
+			const artifactId = requireArtifactId(taskId, input.artifactId);
+			return enqueue(async () => {
+				await ledger.read(taskId);
+				const artifact = await readArtifact(taskId, artifactId);
+				const version = currentVersionOf(artifact);
+				await guard?.(artifact, version);
+				if (version.status === "final") return {
+					artifact,
+					version,
+					alreadyFinal: true
+				};
+				if (version.status !== "approved") throw new SocietyError("CONFLICT", `产物「${artifact.name}」当前版本是 ${version.status}，只有 approved 才能定稿`);
+				const next = {
+					...version,
+					status: "final"
+				};
+				const nextArtifact = replaceCurrent(artifact, next);
+				await writeArtifact(nextArtifact);
+				return {
+					artifact: nextArtifact,
+					version: next,
+					alreadyFinal: false
+				};
+			});
+		},
+		read: readArtifact,
+		async list(filter) {
+			const taskId = requireTaskId(filter.taskId);
+			const task = await ledger.read(taskId);
+			const { artifacts, problems, names } = await scan(taskId);
+			for (const id of task.artifacts) if (!names.has(`${id}${RECORD_SUFFIX}`)) problems.push({
+				file: `${id}${RECORD_SUFFIX}`,
+				reason: "任务记录已登记，但产物文件不存在"
+			});
+			return {
+				artifacts: artifacts.filter((artifact) => (filter.category === void 0 || artifact.category === filter.category) && (filter.status === void 0 || currentVersionOf(artifact).status === filter.status)),
+				problems
+			};
+		},
+		async reconcile() {
+			const attached = [];
+			const missing = [];
+			for (const task of await ledger.list()) {
+				const listed = new Set(task.artifacts);
+				const { artifacts, names } = await scan(task.id);
+				for (const artifact of artifacts) {
+					if (listed.has(artifact.id)) continue;
+					await ledger.attachArtifact(task.id, artifact.id);
+					attached.push(artifact.id);
+				}
+				for (const id of task.artifacts) if (!names.has(`${id}${RECORD_SUFFIX}`)) missing.push(id);
+			}
+			return {
+				attached,
+				missing
+			};
 		}
 	};
 }
@@ -3631,12 +3971,14 @@ function apply(ctx, rawConfig) {
 	const identityQueue = createWriteQueue();
 	const roles = createRoleStore(dataDir, { queue: identityQueue });
 	const agents = createAgentRegistry(dataDir, { queue: identityQueue });
+	const artifacts = createArtifactStore(dataDir, { ledger: tasks });
 	let subagentsFace;
 	const service = {
 		dataDir,
 		tasks,
 		roles,
 		agents,
+		artifacts,
 		lifecycle: createSessionLifecycle({ subagents: () => {
 			if (subagentsFace !== void 0) return subagentsFace;
 			let live;
@@ -3651,6 +3993,10 @@ function apply(ctx, rawConfig) {
 			}
 		} })
 	};
+	artifacts.reconcile().then(({ attached, missing }) => {
+		if (attached.length === 0 && missing.length === 0) return;
+		console.warn(`[dsh-agent-society] 产物启动对账：补登记 ${attached.join("、") || "无"}；登记了但文件不在 ${missing.join("、") || "无"}`);
+	}, (error) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`));
 	const ctxAny = ctx;
 	const globalRoot = ctxAny[Symbol.for("cordis.root")];
 	const staticRoot = Context.root;

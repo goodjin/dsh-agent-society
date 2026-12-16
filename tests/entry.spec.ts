@@ -64,13 +64,14 @@ describe('三行入口', () => {
     expect(service.tasks).toBeDefined()
     expect(service.roles).toBeDefined()
     expect(service.agents).toBeDefined()
+    expect(service.artifacts).toBeDefined()
     expect(service.lifecycle).toBeDefined()
 
     dispose()
     expect(root.provided.agentSociety).toBeUndefined()
   })
 
-  it('端到端（真实盘）：根服务 → 工具行注册八条 → 建任务、建角色、起成员、续投', async () => {
+  it('端到端（真实盘）：根服务 → 工具行注册十二条 → 建任务、建角色、起成员、续投', async () => {
     const { ctx, root } = fakeCtx()
     const dataDir = tempDir()
     applyEntry(ctx, { dataDir })
@@ -81,7 +82,7 @@ describe('三行入口', () => {
       tools: { register: (definition) => (registered.push(definition), () => undefined) },
       agentSociety: service,
     })
-    expect(registered.map((tool) => tool.name)).toHaveLength(8)
+    expect(registered.map((tool) => tool.name)).toHaveLength(12)
     expect(registered.every((tool) => tool.name.startsWith('society_'))).toBe(true)
 
     const host = new FakeSubagents()
@@ -120,7 +121,7 @@ describe('三行入口', () => {
     disposeTools()
   })
 
-  it('UI 行：注册三条路由；注册失败只警告不抛', () => {
+  it('UI 行：注册四条路由；注册失败只警告不抛', () => {
     const { ctx, root } = fakeCtx()
     applyEntry(ctx, { dataDir: tempDir() })
     const service = root.provided.agentSociety as AgentSocietyService
@@ -137,7 +138,12 @@ describe('三行入口', () => {
       connection: { admit: () => ({ peer: {} }) },
       agentSociety: service,
     })
-    expect(paths).toEqual(['/agent-society/tasks', '/agent-society/roles', '/agent-society/agents'])
+    expect(paths).toEqual([
+      '/agent-society/tasks',
+      '/agent-society/roles',
+      '/agent-society/agents',
+      '/agent-society/artifacts',
+    ])
     dispose()
 
     expect(() =>

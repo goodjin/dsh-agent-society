@@ -25,13 +25,14 @@ interface ToolsContext {
   agentSociety: AgentSocietyService
 }
 
-/** 注册八条工具；返回联合注销器交给宿主 effect 生命周期。 */
+/** 注册十二条工具；返回联合注销器交给宿主 effect 生命周期。 */
 export function apply(ctx: ToolsContext): () => void {
   const definitions = buildSocietyTools({
     tasks: ctx.agentSociety.tasks,
     roles: ctx.agentSociety.roles,
     agents: ctx.agentSociety.agents,
     lifecycle: ctx.agentSociety.lifecycle,
+    artifacts: ctx.agentSociety.artifacts,
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
   return () => {

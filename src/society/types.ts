@@ -12,6 +12,8 @@ export type SocietyErrorCode =
   | 'INVALID_INPUT'
   | 'NOT_FOUND'
   | 'CONFLICT'
+  /** 身份或权限不够（不是任务成员、批自己提交的版本、非 root 定稿）。 */
+  | 'FORBIDDEN'
   | 'CORRUPT_RECORD'
   | 'IO_ERROR'
   | 'HOST_UNAVAILABLE'
@@ -50,7 +52,7 @@ export type WriteQueue = <T>(job: () => Promise<T>) => Promise<T>
 
 export type TaskStatus = 'open' | 'closed'
 
-/** 任务记录（落盘为 tasks/<id>/task.json，字段就是这七个）。 */
+/** 任务记录（落盘为 tasks/<id>/task.json）。 */
 export interface SocietyTask {
   id: string
   title: string
@@ -64,6 +66,13 @@ export interface SocietyTask {
   contextVersion: number
   /** 成员共享的工作区目录（绝对路径）。 */
   workspace: string
+  /**
+   * 创建该任务的会话 ID（root）。M2 之前的老记录没有这个字段，读出来是 undefined：
+   * 这种任务的产物没人能定稿（见 README 已知边界）。
+   */
+  rootSessionId?: string
+  /** 已登记的产物 ID 列表。只是索引，以 artifacts/ 目录里的文件为准；老记录读出来是空数组。 */
+  artifacts: string[]
 }
 
 /** 角色模板（落盘为 roles/<roleId>.md：围栏元数据 + 职责正文）。 */
@@ -102,8 +111,8 @@ export interface SharedContext {
 }
 
 export interface TaskLedger {
-  /** 新建任务：落盘 task.json 并建 workspace/ 目录。 */
-  create(input: { title: string; goal: string }): Promise<SocietyTask>
+  /** 新建任务：落盘 task.json 并建 workspace/ 目录。rootSessionId 记创建它的会话。 */
+  create(input: { title: string; goal: string; rootSessionId: string }): Promise<SocietyTask>
   /** 读任务；不存在抛 NOT_FOUND。 */
   read(taskId: string): Promise<SocietyTask>
   /** 列全部任务（按创建时间升序）。 */
@@ -119,6 +128,11 @@ export interface TaskLedger {
   writeContextTemplate(taskId: string, content: string): Promise<SocietyTask>
   /** 取（或渲染）该任务当前版本的公共段：同版本复用同一份文本。 */
   sharedContext(taskId: string): Promise<SharedContext>
+  /**
+   * 把产物 ID 登记进任务记录（幂等；排队读-改-写）。
+   * 产物文件由 ArtifactStore 先写好再调它，两步之间崩溃留下的缺口由启动对账补。
+   */
+  attachArtifact(taskId: string, artifactId: string): Promise<SocietyTask>
 }
 
 export interface RoleStore {
@@ -183,5 +197,120 @@ export interface RegistryDeps {
   fs?: SocietyFs
   now?: () => number
   /** 写队列；不传则本模块自建一个。与 RoleStore 共用同一个实例才能互斥。 */
+  queue?: WriteQueue
+}
+
+/* ───────────────────────── 产物（M2） ───────────────────────── */
+
+/** 产物版本状态：draft（待审）→ approved → final。 */
+export type ArtifactStatus = 'draft' | 'approved' | 'final'
+
+export type ReviewVerdict = 'approve' | 'request_changes'
+
+/** 一条评审记录：谁、什么结论、什么意见、什么时候。 */
+export interface ArtifactReview {
+  reviewer: string
+  verdict: ReviewVerdict
+  comment?: string
+  at: number
+}
+
+export interface ArtifactVersion {
+  /** 版本号（1 起，连续）。 */
+  version: number
+  /** 这一版改了什么。 */
+  changeSummary: string
+  createdAt: number
+  /** 提交这一版的成员会话 ID（判定「不能批自己」用）。 */
+  createdByAgentId: string
+  /** 产物内容在哪（只记位置，不读盘、不校验引用完整性）。 */
+  contentPath: string
+  /** 派生来源（如另一个产物的版本号），可选。 */
+  derivedFrom?: string
+  status: ArtifactStatus
+  reviews: ArtifactReview[]
+}
+
+/** 产物记录（落盘为 tasks/<taskId>/artifacts/<artifactId>.json）。没有顶层 status：状态看当前版本。 */
+export interface Artifact {
+  /** <taskId>-a<seq>。 */
+  id: string
+  taskId: string
+  name: string
+  category: string
+  /** 首个版本的提交者。 */
+  createdByAgentId: string
+  versions: ArtifactVersion[]
+  /** 恒为最后一个版本的版本号。 */
+  currentVersion: number
+}
+
+export interface ArtifactProblem {
+  file: string
+  reason: string
+}
+
+export interface ArtifactSubmitInput {
+  taskId: string
+  name: string
+  category: string
+  changeSummary: string
+  contentPath: string
+  derivedFrom?: string
+  /** 提交者会话 ID：由工具层从调用会话反查，不信模型参数。 */
+  agentId: string
+}
+
+export interface ArtifactReviewInput {
+  taskId: string
+  artifactId: string
+  verdict: ReviewVerdict
+  comment?: string
+  /** 评审人会话 ID：同样由工具层反查。 */
+  reviewerId: string
+}
+
+export interface ArtifactFinalizeInput {
+  taskId: string
+  artifactId: string
+}
+
+/**
+ * 守卫：在产物写队列内、读完记录之后、写盘之前执行（抛错则不写）。
+ * 身份、成员数、任务是否开放都在这里按此刻的记录判定；只能调用不入队的读方法（否则自锁）。
+ */
+export type ArtifactGuard = (artifact: Artifact, version: ArtifactVersion) => Promise<void> | void
+
+export interface ArtifactStore {
+  /** 提交新版本：同名加版本（version = 最大 + 1，draft），异名新建产物。 */
+  submit(
+    input: ArtifactSubmitInput,
+    guard?: ArtifactGuard,
+  ): Promise<{ artifact: Artifact; version: ArtifactVersion; created: boolean }>
+  /** 评审当前版本：approve → approved；request_changes → draft。final 版本拒绝。 */
+  review(
+    input: ArtifactReviewInput,
+    guard?: ArtifactGuard,
+  ): Promise<{ artifact: Artifact; version: ArtifactVersion }>
+  /** 定稿当前版本：只认 approved；已是 final 则原样返回（alreadyFinal）。 */
+  finalize(
+    input: ArtifactFinalizeInput,
+    guard?: ArtifactGuard,
+  ): Promise<{ artifact: Artifact; version: ArtifactVersion; alreadyFinal: boolean }>
+  read(taskId: string, artifactId: string): Promise<Artifact>
+  /** 以 artifacts/ 目录为准列产物；读不出来的文件进 problems。 */
+  list(filter: {
+    taskId: string
+    category?: string
+    status?: ArtifactStatus
+  }): Promise<{ artifacts: Artifact[]; problems: ArtifactProblem[] }>
+  /** 启动对账：文件在、没登记的补登记；登记了、文件不在的只报告（只增不减）。 */
+  reconcile(): Promise<{ attached: string[]; missing: string[] }>
+}
+
+export interface ArtifactStoreDeps {
+  ledger: TaskLedger
+  fs?: SocietyFs
+  now?: () => number
   queue?: WriteQueue
 }

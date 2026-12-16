@@ -2,7 +2,7 @@
  * TaskLedger：任务记录与公共上下文。
  *
  * 落盘布局：
- *   <dataDir>/tasks/<taskId>/task.json              任务记录（七个字段）
+ *   <dataDir>/tasks/<taskId>/task.json              任务记录（含 rootSessionId 与产物索引 artifacts）
  *   <dataDir>/tasks/<taskId>/workspace/             成员共享的工作区
  *   <dataDir>/tasks/<taskId>/context-template.md    任务上下文模板（可选）
  *
@@ -40,8 +40,17 @@ function requireTaskId(value: unknown): string {
   return value
 }
 
+/** 任务记录里的产物 ID：只要是「字母数字与连字符」的安全串，格式由 ArtifactStore 负责。 */
+const ARTIFACT_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9-]{0,80}$/
+
 function parseTask(path: string, value: unknown): SocietyTask {
-  const record = value as Partial<SocietyTask> | null
+  const record = (value ?? {}) as Partial<SocietyTask>
+  // M2 之前的老记录没有 rootSessionId 与 artifacts：前者读成 undefined，后者读成空数组。
+  const rootOk =
+    record.rootSessionId === undefined || (typeof record.rootSessionId === 'string' && record.rootSessionId !== '')
+  const artifactsOk =
+    record.artifacts === undefined ||
+    (Array.isArray(record.artifacts) && record.artifacts.every((id) => typeof id === 'string' && id !== ''))
   const ok =
     record !== null &&
     typeof record === 'object' &&
@@ -55,7 +64,9 @@ function parseTask(path: string, value: unknown): SocietyTask {
     typeof record.contextVersion === 'number' &&
     Number.isInteger(record.contextVersion) &&
     record.contextVersion >= 1 &&
-    typeof record.workspace === 'string'
+    typeof record.workspace === 'string' &&
+    rootOk &&
+    artifactsOk
   if (!ok) throw new SocietyError('CORRUPT_RECORD', `任务记录字段不完整或类型不对: ${path}`)
   return {
     id: record.id as string,
@@ -65,6 +76,8 @@ function parseTask(path: string, value: unknown): SocietyTask {
     createdAt: record.createdAt as number,
     contextVersion: record.contextVersion as number,
     workspace: record.workspace as string,
+    ...(record.rootSessionId === undefined ? {} : { rootSessionId: record.rootSessionId }),
+    artifacts: record.artifacts === undefined ? [] : [...record.artifacts],
   }
 }
 
@@ -120,6 +133,7 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
     async create(input) {
       const title = requireText(input.title, 'title', TITLE_MAX).replace(/\s+/g, ' ')
       const goal = requireText(input.goal, 'goal', GOAL_MAX)
+      const rootSessionId = requireText(input.rootSessionId, 'rootSessionId', 160)
       const id = uuid()
       if (!isTaskId(id)) throw new SocietyError('INVALID_INPUT', `生成的任务 ID 不合法: ${id}`)
       const task: SocietyTask = {
@@ -130,6 +144,8 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
         createdAt: now(),
         contextVersion: 1,
         workspace: workspacePath(id),
+        rootSessionId,
+        artifacts: [],
       }
       await fs.mkdirp(task.workspace)
       await writeTask(task)
@@ -187,6 +203,22 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
         const bumped: SocietyTask = { ...task, contextVersion: task.contextVersion + 1 }
         await writeTask(bumped)
         return bumped
+      })
+    },
+
+    // 读-改-写整段排队：与 close / writeContextTemplate 互斥。
+    async attachArtifact(taskId, artifactId) {
+      const id = requireTaskId(taskId)
+      const artifact = requireText(artifactId, 'artifactId', 81)
+      if (!ARTIFACT_ID_SAFE.test(artifact)) {
+        throw new SocietyError('INVALID_INPUT', `非法产物 ID: ${artifact}`)
+      }
+      return enqueue(async () => {
+        const task = await readTask(id)
+        if (task.artifacts.includes(artifact)) return task
+        const next: SocietyTask = { ...task, artifacts: [...task.artifacts, artifact] }
+        await writeTask(next)
+        return next
       })
     },
 

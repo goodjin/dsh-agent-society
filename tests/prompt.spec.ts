@@ -19,6 +19,7 @@ const task: SocietyTask = {
   createdAt: 1_700_000_000_000,
   contextVersion: 1,
   workspace: '/data/tasks/task-1/workspace',
+  artifacts: [],
 }
 
 const role: RoleTemplate = {

@@ -1,5 +1,6 @@
-import "node:fs/promises";
 import "node:path";
+import "node:fs/promises";
+import "node:crypto";
 
 //#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
@@ -974,6 +975,25 @@ function composeFollowUp(content, task, role) {
 }
 
 //#endregion
+//#region src/society/artifact-store.ts
+/** 产物当前版本（版本链的最后一个；每次提交新版本都成为当前版本）。 */
+function currentVersionOf(artifact) {
+	return artifact.versions[artifact.versions.length - 1];
+}
+function projectArtifact(artifact) {
+	return {
+		artifactId: artifact.id,
+		taskId: artifact.taskId,
+		name: artifact.name,
+		category: artifact.category,
+		createdByAgentId: artifact.createdByAgentId,
+		status: currentVersionOf(artifact).status,
+		currentVersion: artifact.currentVersion,
+		versions: artifact.versions
+	};
+}
+
+//#endregion
 //#region src/society/tools.ts
 function asObject(value, what) {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SocietyError("INVALID_INPUT", `${what} 必须是对象`);
@@ -987,6 +1007,12 @@ function callerOf(exec) {
 	const agent = exec?.agent;
 	if (agent === void 0 || agent === null) throw new SocietyError("INVALID_INPUT", "无法识别调用方会话（exec.agent 缺失）");
 	return agent;
+}
+/** 调用方会话 ID：宿主传入的 exec.agent.id（成员会话里就是它的 childId）。 */
+function callerIdOf(exec) {
+	const id = callerOf(exec).id;
+	if (typeof id !== "string" || id.trim() === "") throw new SocietyError("INVALID_INPUT", "无法识别调用方会话 ID（exec.agent.id 缺失）");
+	return id;
 }
 function signalOf(exec) {
 	const signal = exec?.signal;
@@ -1057,256 +1083,552 @@ const BINDING_OUTPUT = objectSchema({
 	}
 });
 function buildSocietyTools(deps) {
+	const createTask = {
+		name: "society_create_task",
+		description: "新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 society_create_agent / society_list_agents 都用它。",
+		parameters: objectSchema({
+			title: STRING("任务标题（单行）"),
+			goal: STRING("任务目标：这次要达成什么、怎么算完成")
+		}, ["title", "goal"]),
+		output: jsonOutput(TASK_OUTPUT),
+		async execute(args, exec) {
+			const input = asObject(args, "society_create_task 参数");
+			const task = await deps.tasks.create({
+				title: requireText(input.title, "title", 200),
+				goal: requireText(input.goal, "goal", 2e4),
+				rootSessionId: callerIdOf(exec)
+			});
+			return {
+				taskId: task.id,
+				title: task.title,
+				goal: task.goal,
+				status: task.status,
+				createdAt: task.createdAt,
+				contextVersion: task.contextVersion,
+				workspace: task.workspace
+			};
+		}
+	};
+	const closeTask = {
+		name: "society_close_task",
+		description: "关闭任务（幂等）。任务关闭后不能再创建成员，也不能再给它的成员发消息。",
+		parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
+		output: jsonOutput(objectSchema({
+			taskId: STRING("任务 ID"),
+			status: {
+				type: "string",
+				enum: ["closed"]
+			}
+		})),
+		async execute(args) {
+			const input = asObject(args, "society_close_task 参数");
+			const task = await deps.tasks.close(requireText(input.taskId, "taskId", 64));
+			return {
+				taskId: task.id,
+				status: task.status
+			};
+		}
+	};
+	const createRole = {
+		name: "society_create_role",
+		description: "新建一个角色：名称全局唯一。description 是一句话摘要，promptBody 是职责正文（会作为成员个体段注入给该角色的每个成员）。",
+		parameters: objectSchema({
+			name: STRING("角色名称（唯一）"),
+			description: STRING("一句话摘要：这个角色负责什么"),
+			promptBody: STRING("职责正文：具体怎么做、边界在哪")
+		}, [
+			"name",
+			"description",
+			"promptBody"
+		]),
+		output: jsonOutput(ROLE_OUTPUT),
+		async execute(args) {
+			const input = asObject(args, "society_create_role 参数");
+			const role = await deps.roles.create({
+				name: requireText(input.name, "name", 64),
+				description: requireText(input.description, "description", 500),
+				promptBody: requireText(input.promptBody, "promptBody", 1e5)
+			});
+			return {
+				roleId: role.id,
+				name: role.name,
+				description: role.description
+			};
+		}
+	};
+	const deleteRole = {
+		name: "society_delete_role",
+		description: "按 roleId 删除角色。仍被未关闭任务的成员使用的角色不能删除（先关任务或不再使用）。",
+		parameters: objectSchema({ roleId: STRING("角色 ID") }, ["roleId"]),
+		output: jsonOutput(objectSchema({
+			roleId: STRING("角色 ID"),
+			deleted: { type: "boolean" }
+		})),
+		async execute(args) {
+			const input = asObject(args, "society_delete_role 参数");
+			const role = await deps.roles.read(requireText(input.roleId, "roleId", 128));
+			const deleted = await deps.roles.remove(role.id, async (target) => {
+				const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === target.id);
+				const openTasks = /* @__PURE__ */ new Set();
+				for (const binding of bindings) {
+					if (openTasks.has(binding.taskId)) continue;
+					if ((await deps.tasks.read(binding.taskId)).status === "open") openTasks.add(binding.taskId);
+				}
+				if (openTasks.size > 0) throw new SocietyError("CONFLICT", `角色 ${target.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join("、")}），不能删除`);
+			});
+			if (!deleted) throw new SocietyError("NOT_FOUND", `角色不存在: ${role.id}`);
+			return {
+				roleId: role.id,
+				deleted
+			};
+		}
+	};
+	const listRoles = {
+		name: "society_list_roles",
+		description: "列出全部角色（roleId、名称、摘要）。",
+		parameters: objectSchema({}),
+		output: jsonOutput(objectSchema({ roles: {
+			type: "array",
+			items: ROLE_OUTPUT
+		} })),
+		async execute(args) {
+			asObject(args, "society_list_roles 参数");
+			return { roles: (await deps.roles.list()).map((role) => ({
+				roleId: role.id,
+				name: role.name,
+				description: role.description
+			})) };
+		}
+	};
+	const createAgent = {
+		name: "society_create_agent",
+		description: "给任务创建一个成员会话（spawn 模式）：预分配 childId、先落盘绑定、再启动会话。briefing 是给这个成员的一次性交办，可省略。返回 childId。",
+		parameters: objectSchema({
+			taskId: STRING("任务 ID"),
+			roleId: STRING("角色 ID（用 society_list_roles 查）"),
+			briefing: STRING("给这个成员的一次性交办（可选）")
+		}, ["taskId", "roleId"]),
+		output: jsonOutput({
+			...BINDING_OUTPUT,
+			properties: {
+				...BINDING_OUTPUT.properties,
+				contextVersion: {
+					type: "number",
+					description: "启动 prompt 用的公共上下文版本"
+				},
+				phaseError: STRING("成员已启动但阶段更新失败时的说明")
+			}
+		}),
+		async execute(args, exec) {
+			const input = asObject(args, "society_create_agent 参数");
+			const taskId = requireText(input.taskId, "taskId", 64);
+			const roleId = requireText(input.roleId, "roleId", 128);
+			const briefing = optionalText(input.briefing, "briefing", 2e4);
+			const parent = callerOf(exec);
+			const signal = signalOf(exec);
+			const task = await deps.tasks.read(taskId);
+			if (task.status !== "open") throw new SocietyError("CONFLICT", `任务已关闭，不能创建成员: ${task.id}`);
+			const role = await deps.roles.read(roleId);
+			const binding = await deps.agents.reserve({
+				taskId: task.id,
+				roleId: role.id
+			}, async () => {
+				await deps.roles.read(role.id);
+			});
+			try {
+				const shared = await deps.tasks.sharedContext(task.id);
+				const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing));
+				const started = await deps.lifecycle.startActivation({
+					parent,
+					prompt,
+					childId: binding.childId,
+					label: `${role.name}·${task.id}`,
+					signal
+				});
+				let phase = "active";
+				let phaseError;
+				try {
+					await deps.agents.markStarted(started.childId);
+				} catch (error) {
+					phase = "reserved";
+					phaseError = `成员已启动，但阶段更新失败：${messageOf(error)}`;
+				}
+				return {
+					childId: binding.childId,
+					taskId: task.id,
+					roleId: role.id,
+					roleName: role.name,
+					phase,
+					seq: binding.seq,
+					contextVersion: shared.contextVersion,
+					...phaseError === void 0 ? {} : { phaseError }
+				};
+			} catch (error) {
+				try {
+					await deps.agents.release(binding.childId);
+				} catch (rollbackError) {
+					console.warn(`[dsh-agent-society] 撤销预留 ${binding.childId} 失败: ${messageOf(rollbackError)}`);
+				}
+				throw error;
+			}
+		}
+	};
+	const sendMessage = {
+		name: "society_send_message",
+		description: "给已有成员会话续投一条消息。消息末尾自动附一行「任务上下文 + 职责要点」，防止成员压缩后忘了自己的职责。",
+		parameters: objectSchema({
+			agentId: STRING("成员会话 ID（society_create_agent 返回的 childId）"),
+			content: STRING("消息内容")
+		}, ["agentId", "content"]),
+		output: jsonOutput(objectSchema({
+			agentId: STRING("成员会话 ID"),
+			messageId: STRING("宿主返回的消息 ID")
+		})),
+		async execute(args, exec) {
+			const input = asObject(args, "society_send_message 参数");
+			const agentId = requireText(input.agentId, "agentId", 160);
+			const content = requireText(input.content, "content", 1e5);
+			const binding = await deps.agents.get(agentId);
+			if (binding === void 0) throw new SocietyError("NOT_FOUND", `成员不存在: ${agentId}`);
+			const task = await deps.tasks.read(binding.taskId);
+			if (task.status !== "open") throw new SocietyError("CONFLICT", `任务已关闭，不能给成员发消息: ${task.id}`);
+			const role = await deps.roles.read(binding.roleId);
+			const sender = callerOf(exec);
+			const { messageId } = await deps.lifecycle.sendMessage({
+				sender,
+				childId: agentId,
+				content: composeFollowUp(content, task, role),
+				signal: signalOf(exec)
+			});
+			return {
+				agentId,
+				messageId
+			};
+		}
+	};
+	const listAgents = {
+		name: "society_list_agents",
+		description: "列出任务下的成员（childId、角色、阶段、序号）。",
+		parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
+		output: jsonOutput(objectSchema({
+			taskId: STRING("任务 ID"),
+			agents: {
+				type: "array",
+				items: BINDING_OUTPUT
+			}
+		})),
+		async execute(args) {
+			const input = asObject(args, "society_list_agents 参数");
+			const task = await deps.tasks.read(requireText(input.taskId, "taskId", 64));
+			const [bindings, roles] = await Promise.all([deps.agents.listByTask(task.id), deps.roles.list()]);
+			const nameOf = new Map(roles.map((role) => [role.id, role.name]));
+			return {
+				taskId: task.id,
+				agents: bindings.map((binding) => ({
+					childId: binding.childId,
+					taskId: binding.taskId,
+					roleId: binding.roleId,
+					roleName: nameOf.get(binding.roleId) ?? binding.roleId,
+					phase: binding.phase,
+					seq: binding.seq,
+					createdAt: binding.createdAt
+				}))
+			};
+		}
+	};
+	const STATUS_ENUM = {
+		type: "string",
+		enum: [
+			"draft",
+			"approved",
+			"final"
+		]
+	};
+	const PROBLEMS_OUTPUT = {
+		type: "array",
+		items: objectSchema({
+			file: STRING("文件名"),
+			reason: STRING("读不出来的原因")
+		})
+	};
+	const ARTIFACT_VERSION_OUTPUT = objectSchema({
+		version: {
+			type: "number",
+			description: "版本号"
+		},
+		status: STATUS_ENUM,
+		changeSummary: STRING("这一版改了什么"),
+		createdAt: {
+			type: "number",
+			description: "提交时刻（毫秒时间戳）"
+		},
+		createdByAgentId: STRING("提交这一版的成员会话 ID"),
+		contentPath: STRING("产物内容位置"),
+		derivedFrom: STRING("派生来源（可选）"),
+		reviews: {
+			type: "array",
+			items: objectSchema({
+				reviewer: STRING("评审人会话 ID"),
+				verdict: {
+					type: "string",
+					enum: ["approve", "request_changes"]
+				},
+				comment: STRING("评审意见（可选）"),
+				at: {
+					type: "number",
+					description: "评审时刻（毫秒时间戳）"
+				}
+			})
+		}
+	});
+	const ARTIFACT_OUTPUT = objectSchema({
+		artifactId: STRING("产物 ID"),
+		taskId: STRING("任务 ID"),
+		name: STRING("产物名称"),
+		category: STRING("分类"),
+		createdByAgentId: STRING("首个版本的提交者会话 ID"),
+		status: STATUS_ENUM,
+		currentVersion: {
+			type: "number",
+			description: "当前版本号"
+		},
+		versions: {
+			type: "array",
+			items: ARTIFACT_VERSION_OUTPUT
+		}
+	});
+	/**
+	* 以此刻的记录判定调用方在任务里的身份。只调不入队的读方法，
+	* 所以能安全地在产物写队列的守卫里调用（守卫里调排队方法会自锁）。
+	*/
+	async function artifactCaller(deps$1, callerId, taskId) {
+		const task = await deps$1.tasks.read(taskId);
+		const bindings = await deps$1.agents.listByTask(task.id);
+		return {
+			task,
+			isRoot: task.rootSessionId !== void 0 && task.rootSessionId === callerId,
+			isMember: bindings.some((binding) => binding.childId === callerId),
+			memberCount: bindings.length
+		};
+	}
+	function requireOpenTask(task) {
+		if (task.status !== "open") throw new SocietyError("CONFLICT", `任务已关闭，不能再改动产物: ${task.id}`);
+	}
 	return [
+		createTask,
+		closeTask,
+		createRole,
+		deleteRole,
+		listRoles,
+		createAgent,
+		sendMessage,
+		listAgents,
 		{
-			name: "society_create_task",
-			description: "新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 society_create_agent / society_list_agents 都用它。",
+			name: "society_submit_artifact",
+			description: "登记你的产出（任务成员专用）。同名产物加一个新版本（新版本回到待审 draft），异名则新建。changeSummary 写清这一版改了什么，contentPath 写产物内容在哪，derivedFrom 注明派生来源。提交者以调用会话为准，不接受参数指定。",
 			parameters: objectSchema({
-				title: STRING("任务标题（单行）"),
-				goal: STRING("任务目标：这次要达成什么、怎么算完成")
-			}, ["title", "goal"]),
-			output: jsonOutput(TASK_OUTPUT),
-			async execute(args) {
-				const input = asObject(args, "society_create_task 参数");
-				const task = await deps.tasks.create({
-					title: requireText(input.title, "title", 200),
-					goal: requireText(input.goal, "goal", 2e4)
+				taskId: STRING("任务 ID"),
+				name: STRING("产物名称（同一任务内同名即同一产物的不同版本）"),
+				category: STRING("分类（如 report / code / design；建后不改）"),
+				changeSummary: STRING("这一版改了什么"),
+				contentPath: STRING("产物内容位置（如工作区里的文件路径）"),
+				derivedFrom: STRING("派生来源：基于哪个产物或版本改的（可选）")
+			}, [
+				"taskId",
+				"name",
+				"category",
+				"changeSummary",
+				"contentPath"
+			]),
+			output: jsonOutput(objectSchema({
+				artifactId: STRING("产物 ID"),
+				taskId: STRING("任务 ID"),
+				name: STRING("产物名称"),
+				category: STRING("分类"),
+				version: {
+					type: "number",
+					description: "这次提交的版本号"
+				},
+				status: STATUS_ENUM,
+				createdByAgentId: STRING("这一版的提交者会话 ID"),
+				created: {
+					type: "boolean",
+					description: "true 新建了产物；false 给已有产物加了新版本"
+				}
+			})),
+			async execute(args, exec) {
+				const input = asObject(args, "society_submit_artifact 参数");
+				const taskId = requireText(input.taskId, "taskId", 64);
+				const callerId = callerIdOf(exec);
+				const { artifact, version, created } = await deps.artifacts.submit({
+					taskId,
+					name: requireText(input.name, "name", 200),
+					category: requireText(input.category, "category", 64),
+					changeSummary: requireText(input.changeSummary, "changeSummary", 2e3),
+					contentPath: requireText(input.contentPath, "contentPath", 2e3),
+					derivedFrom: optionalText(input.derivedFrom, "derivedFrom", 200),
+					agentId: callerId
+				}, async () => {
+					const caller = await artifactCaller(deps, callerId, taskId);
+					requireOpenTask(caller.task);
+					if (!caller.isMember) throw new SocietyError("FORBIDDEN", `只有任务 ${taskId} 的成员可以提交产物（创建任务的 root 会话不是成员）`);
 				});
 				return {
-					taskId: task.id,
-					title: task.title,
-					goal: task.goal,
-					status: task.status,
-					createdAt: task.createdAt,
-					contextVersion: task.contextVersion,
-					workspace: task.workspace
+					artifactId: artifact.id,
+					taskId: artifact.taskId,
+					name: artifact.name,
+					category: artifact.category,
+					version: version.version,
+					status: version.status,
+					createdByAgentId: version.createdByAgentId,
+					created
 				};
 			}
 		},
 		{
-			name: "society_close_task",
-			description: "关闭任务（幂等）。任务关闭后不能再创建成员，也不能再给它的成员发消息。",
-			parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
-			output: jsonOutput(objectSchema({
+			name: "society_review_artifact",
+			description: "评审产物的当前版本。approve → approved；request_changes → 退回 draft 并留下评审意见。多人任务里不能批准自己提交的版本；已定稿的版本不能再审。任务成员与创建该任务的会话可调用。",
+			parameters: objectSchema({
 				taskId: STRING("任务 ID"),
+				artifactId: STRING("产物 ID"),
+				verdict: {
+					type: "string",
+					enum: ["approve", "request_changes"],
+					description: "评审结论"
+				},
+				comment: STRING("评审意见（可选；退回时建议写清要改什么）")
+			}, [
+				"taskId",
+				"artifactId",
+				"verdict"
+			]),
+			output: jsonOutput(objectSchema({
+				artifactId: STRING("产物 ID"),
+				taskId: STRING("任务 ID"),
+				version: {
+					type: "number",
+					description: "被评审的版本号（当前版本）"
+				},
+				status: STATUS_ENUM,
+				reviewer: STRING("评审人会话 ID"),
+				verdict: {
+					type: "string",
+					enum: ["approve", "request_changes"]
+				},
+				comment: STRING("评审意见（可选）")
+			})),
+			async execute(args, exec) {
+				const input = asObject(args, "society_review_artifact 参数");
+				const taskId = requireText(input.taskId, "taskId", 64);
+				const artifactId = requireText(input.artifactId, "artifactId", 81);
+				const verdict = input.verdict;
+				if (verdict !== "approve" && verdict !== "request_changes") throw new SocietyError("INVALID_INPUT", `verdict 必须是 approve 或 request_changes: ${String(verdict)}`);
+				const comment = optionalText(input.comment, "comment", 2e3);
+				const callerId = callerIdOf(exec);
+				const { artifact, version } = await deps.artifacts.review({
+					taskId,
+					artifactId,
+					verdict,
+					comment,
+					reviewerId: callerId
+				}, async (_artifact, target) => {
+					const caller = await artifactCaller(deps, callerId, taskId);
+					requireOpenTask(caller.task);
+					if (!caller.isMember && !caller.isRoot) throw new SocietyError("FORBIDDEN", `只有任务 ${taskId} 的成员或创建它的会话可以评审产物`);
+					if (verdict === "approve" && caller.memberCount >= 2 && target.createdByAgentId === callerId) throw new SocietyError("FORBIDDEN", "多人任务里不能批准自己提交的版本，请交给别的成员评审");
+				});
+				return {
+					artifactId: artifact.id,
+					taskId: artifact.taskId,
+					version: version.version,
+					status: version.status,
+					reviewer: callerId,
+					verdict,
+					...comment === void 0 ? {} : { comment }
+				};
+			}
+		},
+		{
+			name: "society_finalize_artifact",
+			description: "把产物的当前版本定稿（final）。只有创建该任务的会话（root）能调用，且当前版本必须已通过评审（approved）；已经定稿的原样返回。",
+			parameters: objectSchema({
+				taskId: STRING("任务 ID"),
+				artifactId: STRING("产物 ID")
+			}, ["taskId", "artifactId"]),
+			output: jsonOutput(objectSchema({
+				artifactId: STRING("产物 ID"),
+				taskId: STRING("任务 ID"),
+				version: {
+					type: "number",
+					description: "定稿的版本号（当前版本）"
+				},
+				status: STATUS_ENUM,
+				alreadyFinal: {
+					type: "boolean",
+					description: "true 表示本来就是 final，本次没有改动"
+				}
+			})),
+			async execute(args, exec) {
+				const input = asObject(args, "society_finalize_artifact 参数");
+				const taskId = requireText(input.taskId, "taskId", 64);
+				const artifactId = requireText(input.artifactId, "artifactId", 81);
+				const callerId = callerIdOf(exec);
+				const { artifact, version, alreadyFinal } = await deps.artifacts.finalize({
+					taskId,
+					artifactId
+				}, async () => {
+					const caller = await artifactCaller(deps, callerId, taskId);
+					requireOpenTask(caller.task);
+					if (!caller.isRoot) throw new SocietyError("FORBIDDEN", `只有创建任务 ${taskId} 的会话（root）可以定稿产物`);
+				});
+				return {
+					artifactId: artifact.id,
+					taskId: artifact.taskId,
+					version: version.version,
+					status: version.status,
+					alreadyFinal
+				};
+			}
+		},
+		{
+			name: "society_list_artifacts",
+			description: "列出任务下的产物（含版本链与评审记录）。可按 category、status 过滤；读不出来的产物文件会在 problems 里如实列出。任务关闭后仍可查看。",
+			parameters: objectSchema({
+				taskId: STRING("任务 ID"),
+				category: STRING("只看这个分类（可选）"),
 				status: {
 					type: "string",
-					enum: ["closed"]
+					enum: [
+						"draft",
+						"approved",
+						"final"
+					],
+					description: "只看当前版本处于这个状态的产物（可选）"
 				}
-			})),
-			async execute(args) {
-				const input = asObject(args, "society_close_task 参数");
-				const task = await deps.tasks.close(requireText(input.taskId, "taskId", 64));
-				return {
-					taskId: task.id,
-					status: task.status
-				};
-			}
-		},
-		{
-			name: "society_create_role",
-			description: "新建一个角色：名称全局唯一。description 是一句话摘要，promptBody 是职责正文（会作为成员个体段注入给该角色的每个成员）。",
-			parameters: objectSchema({
-				name: STRING("角色名称（唯一）"),
-				description: STRING("一句话摘要：这个角色负责什么"),
-				promptBody: STRING("职责正文：具体怎么做、边界在哪")
-			}, [
-				"name",
-				"description",
-				"promptBody"
-			]),
-			output: jsonOutput(ROLE_OUTPUT),
-			async execute(args) {
-				const input = asObject(args, "society_create_role 参数");
-				const role = await deps.roles.create({
-					name: requireText(input.name, "name", 64),
-					description: requireText(input.description, "description", 500),
-					promptBody: requireText(input.promptBody, "promptBody", 1e5)
-				});
-				return {
-					roleId: role.id,
-					name: role.name,
-					description: role.description
-				};
-			}
-		},
-		{
-			name: "society_delete_role",
-			description: "按 roleId 删除角色。仍被未关闭任务的成员使用的角色不能删除（先关任务或不再使用）。",
-			parameters: objectSchema({ roleId: STRING("角色 ID") }, ["roleId"]),
-			output: jsonOutput(objectSchema({
-				roleId: STRING("角色 ID"),
-				deleted: { type: "boolean" }
-			})),
-			async execute(args) {
-				const input = asObject(args, "society_delete_role 参数");
-				const role = await deps.roles.read(requireText(input.roleId, "roleId", 128));
-				const deleted = await deps.roles.remove(role.id, async (target) => {
-					const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === target.id);
-					const openTasks = /* @__PURE__ */ new Set();
-					for (const binding of bindings) {
-						if (openTasks.has(binding.taskId)) continue;
-						if ((await deps.tasks.read(binding.taskId)).status === "open") openTasks.add(binding.taskId);
-					}
-					if (openTasks.size > 0) throw new SocietyError("CONFLICT", `角色 ${target.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join("、")}），不能删除`);
-				});
-				if (!deleted) throw new SocietyError("NOT_FOUND", `角色不存在: ${role.id}`);
-				return {
-					roleId: role.id,
-					deleted
-				};
-			}
-		},
-		{
-			name: "society_list_roles",
-			description: "列出全部角色（roleId、名称、摘要）。",
-			parameters: objectSchema({}),
-			output: jsonOutput(objectSchema({ roles: {
-				type: "array",
-				items: ROLE_OUTPUT
-			} })),
-			async execute(args) {
-				asObject(args, "society_list_roles 参数");
-				return { roles: (await deps.roles.list()).map((role) => ({
-					roleId: role.id,
-					name: role.name,
-					description: role.description
-				})) };
-			}
-		},
-		{
-			name: "society_create_agent",
-			description: "给任务创建一个成员会话（spawn 模式）：预分配 childId、先落盘绑定、再启动会话。briefing 是给这个成员的一次性交办，可省略。返回 childId。",
-			parameters: objectSchema({
-				taskId: STRING("任务 ID"),
-				roleId: STRING("角色 ID（用 society_list_roles 查）"),
-				briefing: STRING("给这个成员的一次性交办（可选）")
-			}, ["taskId", "roleId"]),
-			output: jsonOutput({
-				...BINDING_OUTPUT,
-				properties: {
-					...BINDING_OUTPUT.properties,
-					contextVersion: {
-						type: "number",
-						description: "启动 prompt 用的公共上下文版本"
-					},
-					phaseError: STRING("成员已启动但阶段更新失败时的说明")
-				}
-			}),
-			async execute(args, exec) {
-				const input = asObject(args, "society_create_agent 参数");
-				const taskId = requireText(input.taskId, "taskId", 64);
-				const roleId = requireText(input.roleId, "roleId", 128);
-				const briefing = optionalText(input.briefing, "briefing", 2e4);
-				const parent = callerOf(exec);
-				const signal = signalOf(exec);
-				const task = await deps.tasks.read(taskId);
-				if (task.status !== "open") throw new SocietyError("CONFLICT", `任务已关闭，不能创建成员: ${task.id}`);
-				const role = await deps.roles.read(roleId);
-				const binding = await deps.agents.reserve({
-					taskId: task.id,
-					roleId: role.id
-				}, async () => {
-					await deps.roles.read(role.id);
-				});
-				try {
-					const shared = await deps.tasks.sharedContext(task.id);
-					const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing));
-					const started = await deps.lifecycle.startActivation({
-						parent,
-						prompt,
-						childId: binding.childId,
-						label: `${role.name}·${task.id}`,
-						signal
-					});
-					let phase = "active";
-					let phaseError;
-					try {
-						await deps.agents.markStarted(started.childId);
-					} catch (error) {
-						phase = "reserved";
-						phaseError = `成员已启动，但阶段更新失败：${messageOf(error)}`;
-					}
-					return {
-						childId: binding.childId,
-						taskId: task.id,
-						roleId: role.id,
-						roleName: role.name,
-						phase,
-						seq: binding.seq,
-						contextVersion: shared.contextVersion,
-						...phaseError === void 0 ? {} : { phaseError }
-					};
-				} catch (error) {
-					try {
-						await deps.agents.release(binding.childId);
-					} catch (rollbackError) {
-						console.warn(`[dsh-agent-society] 撤销预留 ${binding.childId} 失败: ${messageOf(rollbackError)}`);
-					}
-					throw error;
-				}
-			}
-		},
-		{
-			name: "society_send_message",
-			description: "给已有成员会话续投一条消息。消息末尾自动附一行「任务上下文 + 职责要点」，防止成员压缩后忘了自己的职责。",
-			parameters: objectSchema({
-				agentId: STRING("成员会话 ID（society_create_agent 返回的 childId）"),
-				content: STRING("消息内容")
-			}, ["agentId", "content"]),
-			output: jsonOutput(objectSchema({
-				agentId: STRING("成员会话 ID"),
-				messageId: STRING("宿主返回的消息 ID")
-			})),
-			async execute(args, exec) {
-				const input = asObject(args, "society_send_message 参数");
-				const agentId = requireText(input.agentId, "agentId", 160);
-				const content = requireText(input.content, "content", 1e5);
-				const binding = await deps.agents.get(agentId);
-				if (binding === void 0) throw new SocietyError("NOT_FOUND", `成员不存在: ${agentId}`);
-				const task = await deps.tasks.read(binding.taskId);
-				if (task.status !== "open") throw new SocietyError("CONFLICT", `任务已关闭，不能给成员发消息: ${task.id}`);
-				const role = await deps.roles.read(binding.roleId);
-				const sender = callerOf(exec);
-				const { messageId } = await deps.lifecycle.sendMessage({
-					sender,
-					childId: agentId,
-					content: composeFollowUp(content, task, role),
-					signal: signalOf(exec)
-				});
-				return {
-					agentId,
-					messageId
-				};
-			}
-		},
-		{
-			name: "society_list_agents",
-			description: "列出任务下的成员（childId、角色、阶段、序号）。",
-			parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
+			}, ["taskId"]),
 			output: jsonOutput(objectSchema({
 				taskId: STRING("任务 ID"),
-				agents: {
+				artifacts: {
 					type: "array",
-					items: BINDING_OUTPUT
-				}
+					items: ARTIFACT_OUTPUT
+				},
+				problems: PROBLEMS_OUTPUT
 			})),
 			async execute(args) {
-				const input = asObject(args, "society_list_agents 参数");
-				const task = await deps.tasks.read(requireText(input.taskId, "taskId", 64));
-				const [bindings, roles] = await Promise.all([deps.agents.listByTask(task.id), deps.roles.list()]);
-				const nameOf = new Map(roles.map((role) => [role.id, role.name]));
+				const input = asObject(args, "society_list_artifacts 参数");
+				const taskId = requireText(input.taskId, "taskId", 64);
+				const category = optionalText(input.category, "category", 64);
+				const status = input.status;
+				if (status !== void 0 && status !== "draft" && status !== "approved" && status !== "final") throw new SocietyError("INVALID_INPUT", `status 必须是 draft、approved 或 final: ${String(status)}`);
+				const { artifacts, problems } = await deps.artifacts.list({
+					taskId,
+					category,
+					status
+				});
 				return {
-					taskId: task.id,
-					agents: bindings.map((binding) => ({
-						childId: binding.childId,
-						taskId: binding.taskId,
-						roleId: binding.roleId,
-						roleName: nameOf.get(binding.roleId) ?? binding.roleId,
-						phase: binding.phase,
-						seq: binding.seq,
-						createdAt: binding.createdAt
-					}))
+					taskId,
+					artifacts: artifacts.map(projectArtifact),
+					problems
 				};
 			}
 		}
@@ -1320,13 +1642,14 @@ const name = "agent-society-tools";
 const inject = ["tools", "agentSociety"];
 /** 行配置：无。导出空 Config 让形状显式。 */
 const Config = Schema.object({});
-/** 注册八条工具；返回联合注销器交给宿主 effect 生命周期。 */
+/** 注册十二条工具；返回联合注销器交给宿主 effect 生命周期。 */
 function apply(ctx) {
 	const disposers = buildSocietyTools({
 		tasks: ctx.agentSociety.tasks,
 		roles: ctx.agentSociety.roles,
 		agents: ctx.agentSociety.agents,
-		lifecycle: ctx.agentSociety.lifecycle
+		lifecycle: ctx.agentSociety.lifecycle,
+		artifacts: ctx.agentSociety.artifacts
 	}).map((definition) => ctx.tools.register(definition));
 	return () => {
 		for (const dispose of disposers) dispose?.();

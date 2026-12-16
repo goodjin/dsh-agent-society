@@ -26,6 +26,7 @@ export function apply(ctx: UiContext): () => void {
       tasks: ctx.agentSociety.tasks,
       roles: ctx.agentSociety.roles,
       agents: ctx.agentSociety.agents,
+      artifacts: ctx.agentSociety.artifacts,
     })
   } catch (error) {
     // 注册失败（例如宿主 webServer 契约不匹配）要出声，不能静默变成「没有界面数据」。

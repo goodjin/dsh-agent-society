@@ -1,8 +1,8 @@
 /**
  * 宿主根服务行入口（`@goodjin2/dsh-agent-society`）。
  *
- * 负责建四个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
- * AgentRegistry / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
+ * 负责建五个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
+ * AgentRegistry / ArtifactStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
  * 本行不做按会话的事：没有系统提示词注入，没有监听。
  */
 
@@ -13,11 +13,12 @@ import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 
 import { createAgentRegistry } from './society/agent-registry.ts'
+import { createArtifactStore } from './society/artifact-store.ts'
 import { createWriteQueue } from './society/fs.ts'
 import { createRoleStore } from './society/role-store.ts'
 import { createSessionLifecycle, type SessionLifecycle, type SubagentsFace } from './society/session-lifecycle.ts'
 import { createTaskLedger } from './society/task-ledger.ts'
-import type { AgentRegistry, RoleStore, TaskLedger } from './society/types.ts'
+import type { AgentRegistry, ArtifactStore, RoleStore, TaskLedger } from './society/types.ts'
 
 /** 插件名：必须恰好等于包名（裸包名行同时是宿主根服务行）。 */
 export const name = '@goodjin2/dsh-agent-society'
@@ -35,6 +36,7 @@ export interface AgentSocietyService {
   tasks: TaskLedger
   roles: RoleStore
   agents: AgentRegistry
+  artifacts: ArtifactStore
   lifecycle: SessionLifecycle
 }
 
@@ -71,6 +73,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const identityQueue = createWriteQueue()
   const roles = createRoleStore(dataDir, { queue: identityQueue })
   const agents = createAgentRegistry(dataDir, { queue: identityQueue })
+  const artifacts = createArtifactStore(dataDir, { ledger: tasks })
 
   // 宿主子代理服务：机会式依赖。行不声明 subagents（缺它时整行会停在待装载），
   // 而是在调用时现取；取不到就让 create_agent / send_message 明确报 HOST_UNAVAILABLE。
@@ -93,7 +96,19 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     },
   })
 
-  const service: AgentSocietyService = { dataDir, tasks, roles, agents, lifecycle }
+  const service: AgentSocietyService = { dataDir, tasks, roles, agents, artifacts, lifecycle }
+
+  // 启动对账：补登记「有文件、没登记」的产物（只增不减）；失败只警告，不挡装载。
+  void artifacts.reconcile().then(
+    ({ attached, missing }) => {
+      if (attached.length === 0 && missing.length === 0) return
+      console.warn(
+        `[dsh-agent-society] 产物启动对账：补登记 ${attached.join('、') || '无'}；` +
+          `登记了但文件不在 ${missing.join('、') || '无'}`,
+      )
+    },
+    (error: unknown) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`),
+  )
 
   // 服务必须发布到根作用域：预设内部行（tools / ui）经 isolate 解析服务，
   // 只有根级 provide 才能让子上下文看见。根上下文的取法跨 cordis 版本：

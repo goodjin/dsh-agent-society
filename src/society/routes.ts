@@ -1,9 +1,10 @@
 /**
- * UIHost：三条只读 JSON 路由，供界面与排查用。
+ * UIHost：四条只读 JSON 路由，供界面与排查用。
  *
- *   GET /agent-society/tasks    → { tasks: [...] }
- *   GET /agent-society/roles    → { roles: [...], problems: [...] }
- *   GET /agent-society/agents   → { agents: [...] }（可带 ?taskId=<id>）
+ *   GET /agent-society/tasks      → { tasks: [...] }
+ *   GET /agent-society/roles      → { roles: [...], problems: [...] }
+ *   GET /agent-society/agents     → { agents: [...] }（可带 ?taskId=<id>）
+ *   GET /agent-society/artifacts  → { artifacts: [...], problems? }（可带 ?taskId=<id>；产物含版本链）
  *
  * 每条请求先过登录准入，再校验方法，最后才进存储（拒绝的请求零 IO）；
  * 失败一律 `{error:{code,message}}`，不伪装成 200 或空列表。
@@ -11,11 +12,13 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-import { SocietyError, type AgentRegistry, type RoleStore, type TaskLedger } from './types.ts'
+import { projectArtifact } from './artifact-store.ts'
+import { SocietyError, type AgentRegistry, type ArtifactStore, type RoleStore, type TaskLedger } from './types.ts'
 
 export const SOCIETY_TASKS_PATH = '/agent-society/tasks'
 export const SOCIETY_ROLES_PATH = '/agent-society/roles'
 export const SOCIETY_AGENTS_PATH = '/agent-society/agents'
+export const SOCIETY_ARTIFACTS_PATH = '/agent-society/artifacts'
 
 export interface SocietyRouteContext {
   effect(factory: () => unknown, label?: string): unknown
@@ -35,9 +38,10 @@ export interface SocietyRouteDeps {
   tasks: TaskLedger
   roles: RoleStore
   agents: AgentRegistry
+  artifacts: ArtifactStore
 }
 
-/** 错误码 → HTTP 状态：输入错 400、不存在 404、冲突 409，其余（含存储损坏）500。 */
+/** 错误码 → HTTP 状态：输入错 400、权限不够 403、不存在 404、冲突 409，其余（含存储损坏）500。 */
 function errorStatus(error: unknown): number {
   if (error instanceof SocietyError) {
     switch (error.code) {
@@ -47,6 +51,8 @@ function errorStatus(error: unknown): number {
         return 404
       case 'CONFLICT':
         return 409
+      case 'FORBIDDEN':
+        return 403
       default:
         return 500
     }
@@ -133,5 +139,21 @@ export function registerSocietyRoutes(ctx: SocietyRouteContext, deps: SocietyRou
       return JSON.stringify({ agents: await deps.agents.listByTask(task.id) })
     }
     return JSON.stringify({ agents: await deps.agents.listAll() })
+  })
+
+  handle(SOCIETY_ARTIFACTS_PATH, async (request) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    const taskId = url.searchParams.get('taskId')
+    if (taskId !== null && taskId !== '') {
+      const { artifacts, problems } = await deps.artifacts.list({ taskId })
+      return JSON.stringify({ artifacts: artifacts.map(projectArtifact), problems })
+    }
+    // 不带 taskId：全量（按任务创建顺序拼起来）。跨任务的坏文件只随各自任务的任务级查询带出。
+    const all = []
+    for (const task of await deps.tasks.list()) {
+      const { artifacts } = await deps.artifacts.list({ taskId: task.id })
+      for (const artifact of artifacts) all.push(projectArtifact(artifact))
+    }
+    return JSON.stringify({ artifacts: all })
   })
 }

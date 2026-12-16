@@ -18,7 +18,7 @@ function shardOf(h: Harness, taskId: string): {
 }
 
 describe('工具清单', () => {
-  it('恰好八条，全部带 society_ 前缀（与宿主原生工具不重名）', () => {
+  it('恰好十二条，全部带 society_ 前缀（与宿主原生工具不重名）', () => {
     const h = createHarness()
     expect(h.tools.map((tool) => tool.name)).toEqual([
       'society_create_task',
@@ -29,6 +29,10 @@ describe('工具清单', () => {
       'society_create_agent',
       'society_send_message',
       'society_list_agents',
+      'society_submit_artifact',
+      'society_review_artifact',
+      'society_finalize_artifact',
+      'society_list_artifacts',
     ])
     for (const tool of h.tools) {
       expect(tool.name.startsWith('society_')).toBe(true)
@@ -347,4 +351,290 @@ describe('角色与清单工具', () => {
     const blocks = h.tool('society_list_roles').output.render({}, value)
     expect(blocks).toEqual([{ type: 'text', text: JSON.stringify(value, null, 2) }])
   })
+
+/* ───────────────────────── 产物（M2） ───────────────────────── */
+
+interface ArtifactResult {
+  artifactId: string
+  taskId: string
+  version: number
+  status: string
+  createdByAgentId?: string
+  created?: boolean
+  alreadyFinal?: boolean
+  reviewer?: string
+}
+
+interface ListedArtifact {
+  artifactId: string
+  status: string
+  currentVersion: number
+  versions: Array<{ version: number; status: string; createdByAgentId: string; reviews: Array<{ reviewer: string }> }>
+}
+
+/** 以 root 身份起一个成员，返回它的 childId（工具调用时 exec.agent.id 就是它）。 */
+async function addMember(h: Harness, taskId: string, roleId: string): Promise<string> {
+  const created = (await h.tool('society_create_agent').execute({ taskId, roleId }, h.exec)) as { childId: string }
+  return created.childId
+}
+
+const asSession = (id: string): { agent: { id: string } } => ({ agent: { id } })
+
+/** 一个任务 + 两名成员（alice、bob）：多人任务的默认班底。 */
+async function artifactTeam() {
+  const h = createHarness()
+  const { taskId, roleId } = await seedTaskAndRole(h)
+  const alice = await addMember(h, taskId, roleId)
+  const bob = await addMember(h, taskId, roleId)
+  return { h, taskId, roleId, alice, bob }
+}
+
+function submitArtifact(
+  h: Harness,
+  taskId: string,
+  exec: unknown,
+  over: Record<string, unknown> = {},
+): Promise<ArtifactResult> {
+  return h.tool('society_submit_artifact').execute(
+    {
+      taskId,
+      name: '登录接口设计',
+      category: 'design',
+      changeSummary: '初稿',
+      contentPath: 'workspace/design.md',
+      ...over,
+    },
+    exec,
+  ) as Promise<ArtifactResult>
+}
+
+function reviewArtifact(
+  h: Harness,
+  taskId: string,
+  exec: unknown,
+  artifactId: string,
+  verdict: 'approve' | 'request_changes',
+  over: Record<string, unknown> = {},
+): Promise<ArtifactResult> {
+  return h.tool('society_review_artifact').execute({ taskId, artifactId, verdict, ...over }, exec) as Promise<ArtifactResult>
+}
+
+function finalizeArtifact(h: Harness, taskId: string, exec: unknown, artifactId: string): Promise<ArtifactResult> {
+  return h.tool('society_finalize_artifact').execute({ taskId, artifactId }, exec) as Promise<ArtifactResult>
+}
+
+function listArtifacts(
+  h: Harness,
+  taskId: string,
+  over: Record<string, unknown> = {},
+): Promise<{ artifacts: ListedArtifact[]; problems: Array<{ file: string; reason: string }> }> {
+  return h.tool('society_list_artifacts').execute({ taskId, ...over }, h.exec) as Promise<{
+    artifacts: ListedArtifact[]
+    problems: Array<{ file: string; reason: string }>
+  }>
+}
+
+describe('产物工具（M2）', () => {
+  it('全路径：成员提交 → 别的成员批准 → root 定稿', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+
+    const submitted = await submitArtifact(h, taskId, asSession(alice))
+    expect(submitted).toMatchObject({
+      artifactId: `${taskId}-a1`,
+      taskId,
+      version: 1,
+      status: 'draft',
+      createdByAgentId: alice,
+      created: true,
+    })
+
+    const approved = await reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'approve', {
+      comment: '结构清楚',
+    })
+    expect(approved).toMatchObject({
+      version: 1,
+      status: 'approved',
+      reviewer: bob,
+      verdict: 'approve',
+      comment: '结构清楚',
+    })
+
+    const finalized = await finalizeArtifact(h, taskId, h.exec, submitted.artifactId)
+    expect(finalized).toMatchObject({ version: 1, status: 'final', alreadyFinal: false })
+
+    const listed = await listArtifacts(h, taskId)
+    expect(listed.artifacts).toHaveLength(1)
+    expect(listed.artifacts[0]).toMatchObject({ artifactId: submitted.artifactId, status: 'final', currentVersion: 1 })
+    expect(listed.artifacts[0]!.versions[0]!.reviews[0]!.reviewer).toBe(bob)
+  })
+
+  it('多人任务：作者自批被拒；别的成员可批；作者可以对自己提意见', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+    const submitted = await submitArtifact(h, taskId, asSession(alice))
+
+    await expect(reviewArtifact(h, taskId, asSession(alice), submitted.artifactId, 'approve')).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    })
+    const changes = await reviewArtifact(h, taskId, asSession(alice), submitted.artifactId, 'request_changes', {
+      comment: '我自己再补一段',
+    })
+    expect(changes).toMatchObject({ status: 'draft', reviewer: alice })
+    // 提意见不改「作者」身份：再自批仍然被拒。
+    await expect(reviewArtifact(h, taskId, asSession(alice), submitted.artifactId, 'approve')).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    })
+
+    const approved = await reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'approve')
+    expect(approved).toMatchObject({ status: 'approved', reviewer: bob })
+  })
+
+  it('单人任务：作者可自批到 approved；定稿只认 root，成员定稿被拒', async () => {
+    const h = createHarness()
+    const { taskId, roleId } = await seedTaskAndRole(h)
+    const solo = await addMember(h, taskId, roleId)
+    const submitted = await submitArtifact(h, taskId, asSession(solo))
+
+    const approved = await reviewArtifact(h, taskId, asSession(solo), submitted.artifactId, 'approve')
+    expect(approved).toMatchObject({ status: 'approved', reviewer: solo })
+
+    await expect(finalizeArtifact(h, taskId, asSession(solo), submitted.artifactId)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    })
+    const finalized = await finalizeArtifact(h, taskId, h.exec, submitted.artifactId)
+    expect(finalized).toMatchObject({ status: 'final' })
+  })
+
+  it('final 后加新版本：产物整体退回 draft；final 版本不能再审', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+    const submitted = await submitArtifact(h, taskId, asSession(alice))
+    await reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'approve')
+    await finalizeArtifact(h, taskId, h.exec, submitted.artifactId)
+
+    await expect(
+      reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'request_changes'),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    const next = await submitArtifact(h, taskId, asSession(alice), { changeSummary: '补错误码表' })
+    expect(next).toMatchObject({ version: 2, status: 'draft', created: false, createdByAgentId: alice })
+
+    const listed = await listArtifacts(h, taskId)
+    expect(listed.artifacts[0]).toMatchObject({ status: 'draft', currentVersion: 2 })
+    expect(listed.artifacts[0]!.versions.map((version) => version.status)).toEqual(['final', 'draft'])
+  })
+
+  it('身份反查不信参数：伪造 createdByAgentId / reviewer 被忽略', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+    const forged = await submitArtifact(h, taskId, asSession(alice), {
+      createdByAgentId: 'parent-session',
+      agentId: 'someone-else',
+      reviewerId: 'someone-else',
+    })
+    expect(forged).toMatchObject({ createdByAgentId: alice })
+
+    const reviewed = await reviewArtifact(h, taskId, asSession(bob), forged.artifactId, 'approve', {
+      reviewer: alice,
+      reviewerId: 'parent-session',
+    })
+    expect(reviewed).toMatchObject({ reviewer: bob })
+
+    const onDisk = h.fs.json(`/data/tasks/${taskId}/artifacts/${forged.artifactId}.json`) as {
+      createdByAgentId: string
+      versions: Array<{ createdByAgentId: string; reviews: Array<{ reviewer: string }> }>
+    }
+    expect(onDisk.createdByAgentId).toBe(alice)
+    expect(onDisk.versions[0]).toMatchObject({ createdByAgentId: alice, reviews: [{ reviewer: bob }] })
+  })
+
+  it('root 不是成员：不能提交；无关会话不能提交也不能评审；root 可以评审', async () => {
+    const { h, taskId, alice } = await artifactTeam()
+    await expect(submitArtifact(h, taskId, h.exec)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    await expect(submitArtifact(h, taskId, asSession('outsider'))).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    expect(h.fs.json(`/data/tasks/${taskId}/artifacts/${taskId}-a1.json`)).toBeUndefined()
+
+    const submitted = await submitArtifact(h, taskId, asSession(alice))
+    await expect(
+      reviewArtifact(h, taskId, asSession('outsider'), submitted.artifactId, 'approve'),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    const byRoot = await reviewArtifact(h, taskId, h.exec, submitted.artifactId, 'approve')
+    expect(byRoot).toMatchObject({ status: 'approved', reviewer: 'parent-session' })
+
+    // 认不出调用会话（exec.agent.id 缺失）直接拒绝。
+    await expect(
+      h.tool('society_submit_artifact').execute(
+        { taskId, name: 'x', category: 'code', changeSummary: 'y', contentPath: 'z' },
+        {},
+      ),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+  })
+
+  it('任务关闭后：提交 / 评审 / 定稿都被拒；查看仍可用', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+    const submitted = await submitArtifact(h, taskId, asSession(alice))
+    await reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'approve')
+    await h.tool('society_close_task').execute({ taskId }, h.exec)
+
+    await expect(submitArtifact(h, taskId, asSession(alice))).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(
+      reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'request_changes'),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(finalizeArtifact(h, taskId, h.exec, submitted.artifactId)).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    const listed = await listArtifacts(h, taskId)
+    expect(listed.artifacts).toHaveLength(1)
+    expect(listed.artifacts[0]).toMatchObject({ status: 'approved', currentVersion: 1 })
+  })
+
+  it('create_task 记下创建它的会话；老任务（没有 rootSessionId）没人能定稿', async () => {
+    const h = createHarness()
+    const created = (await h.tool('society_create_task').execute(
+      { title: '实现登录接口', goal: '可用' },
+      asSession('root-1'),
+    )) as { taskId: string }
+    const record = await h.tasks.read(created.taskId)
+    expect(record.rootSessionId).toBe('root-1')
+    expect(record.artifacts).toEqual([])
+
+    // M2 之前的老记录：七个字段，没有 rootSessionId。
+    const old = await h.tasks.create({ title: '老任务', goal: 'g', rootSessionId: 'root-2' })
+    h.fs.files.set(
+      `/data/tasks/${old.id}/task.json`,
+      JSON.stringify({
+        id: old.id,
+        title: '老任务',
+        goal: 'g',
+        status: 'open',
+        createdAt: 1,
+        contextVersion: 1,
+        workspace: `/data/tasks/${old.id}/workspace`,
+      }),
+    )
+    expect((await h.tasks.read(old.id)).rootSessionId).toBeUndefined()
+
+    const role = await h.roles.create({ name: '编码员', description: '写代码', promptBody: '按规格实现。' })
+    const member = await addMember(h, old.id, role.id)
+    const submitted = await submitArtifact(h, old.id, asSession(member))
+    await reviewArtifact(h, old.id, asSession(member), submitted.artifactId, 'approve')
+    await expect(finalizeArtifact(h, old.id, asSession('root-2'), submitted.artifactId)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    })
+  })
+
+  it('list_artifacts：按状态过滤；读不出来的产物文件如实列出', async () => {
+    const { h, taskId, alice, bob } = await artifactTeam()
+    const first = await submitArtifact(h, taskId, asSession(alice), { name: '甲' })
+    await submitArtifact(h, taskId, asSession(alice), { name: '乙', category: 'code' })
+    await reviewArtifact(h, taskId, asSession(bob), first.artifactId, 'approve')
+    h.fs.files.set(`/data/tasks/${taskId}/artifacts/${taskId}-a7.json`, '{ not json')
+
+    const all = await listArtifacts(h, taskId)
+    expect(all.artifacts.map((artifact) => artifact.artifactId)).toEqual([`${taskId}-a1`, `${taskId}-a2`])
+    expect(all.problems).toEqual([{ file: `${taskId}-a7.json`, reason: expect.any(String) }])
+
+    const approved = await listArtifacts(h, taskId, { status: 'approved' })
+    expect(approved.artifacts.map((artifact) => artifact.artifactId)).toEqual([`${taskId}-a1`])
+    const byCategory = await listArtifacts(h, taskId, { category: 'code' })
+    expect(byCategory.artifacts.map((artifact) => artifact.artifactId)).toEqual([`${taskId}-a2`])
+    await expect(listArtifacts(h, taskId, { status: 'in_review' })).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+  })
+})
 })

@@ -1,7 +1,8 @@
 /**
- * 面向模型的八个工具：任务（society_create_task / society_close_task）、角色
+ * 面向模型的十二个工具：任务（society_create_task / society_close_task）、角色
  * （society_create_role / society_delete_role / society_list_roles）、成员
- * （society_create_agent / society_send_message / society_list_agents）。
+ * （society_create_agent / society_send_message / society_list_agents）、产物
+ * （society_submit_artifact / society_review_artifact / society_finalize_artifact / society_list_artifacts）。
  *
  * 【工具名一律带 society_ 前缀】宿主原生自带 send_message、list_agents，插件同名注册会被宿主
  * 静默遮蔽：模型工具表里是宿主定义，插件这两条永远调不到且没有任何警告（M1 实机验收踩过）。
@@ -13,12 +14,24 @@
  * create_agent 是四条铁律的汇合点，顺序不能调换：
  *   ① 预分配 childId（序号只增不退）→ ② 两处落盘绑定 → 启动会话 → 标记 active；
  *   启动失败 → ④ 只撤销本次预留行。
+ *
+ * 产物三条写工具（submit / review / finalize）的身份与权限都在守卫里判：
+ * 守卫由 ArtifactStore 在写队列内、读完记录之后、写盘之前调用，
+ * 成员数、任务状态都以守卫执行那一刻的记录为准。
  */
 
+import { projectArtifact } from './artifact-store.ts'
 import { messageOf, requireText } from './fs.ts'
 import { composeActivationPrompt, composeFollowUp, renderIndividualContext } from './prompt.ts'
 import type { SessionLifecycle } from './session-lifecycle.ts'
-import { SocietyError, type AgentRegistry, type RoleStore, type TaskLedger } from './types.ts'
+import {
+  SocietyError,
+  type AgentRegistry,
+  type ArtifactStore,
+  type RoleStore,
+  type SocietyTask,
+  type TaskLedger,
+} from './types.ts'
 
 /** 面向模型的一个内容块（与宿主工具输出内容块同形）。 */
 export interface ToolContentBlock {
@@ -43,6 +56,7 @@ export interface SocietyToolDeps {
   roles: RoleStore
   agents: AgentRegistry
   lifecycle: SessionLifecycle
+  artifacts: ArtifactStore
 }
 
 /* ───────────────────────── 边界守卫 ───────────────────────── */
@@ -65,6 +79,15 @@ function callerOf(exec: unknown): unknown {
     throw new SocietyError('INVALID_INPUT', '无法识别调用方会话（exec.agent 缺失）')
   }
   return agent
+}
+
+/** 调用方会话 ID：宿主传入的 exec.agent.id（成员会话里就是它的 childId）。 */
+function callerIdOf(exec: unknown): string {
+  const id = (callerOf(exec) as { id?: unknown }).id
+  if (typeof id !== 'string' || id.trim() === '') {
+    throw new SocietyError('INVALID_INPUT', '无法识别调用方会话 ID（exec.agent.id 缺失）')
+  }
+  return id
 }
 
 function signalOf(exec: unknown): AbortSignal {
@@ -130,11 +153,13 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       ['title', 'goal'],
     ),
     output: jsonOutput(TASK_OUTPUT),
-    async execute(args) {
+    async execute(args, exec) {
       const input = asObject(args, 'society_create_task 参数')
       const task = await deps.tasks.create({
         title: requireText(input.title, 'title', 200),
         goal: requireText(input.goal, 'goal', 20_000),
+        // 记下创建它的会话：之后只有它能定稿这个任务的产物。
+        rootSessionId: callerIdOf(exec),
       })
       return {
         taskId: task.id,
@@ -362,5 +387,285 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     },
   }
 
-  return [createTask, closeTask, createRole, deleteRole, listRoles, createAgent, sendMessage, listAgents]
+  /* ───────────────────────── 产物（M2） ───────────────────────── */
+
+  const STATUS_ENUM = { type: 'string', enum: ['draft', 'approved', 'final'] }
+  const PROBLEMS_OUTPUT = {
+    type: 'array',
+    items: objectSchema({ file: STRING('文件名'), reason: STRING('读不出来的原因') }),
+  }
+  const ARTIFACT_VERSION_OUTPUT = objectSchema({
+    version: { type: 'number', description: '版本号' },
+    status: STATUS_ENUM,
+    changeSummary: STRING('这一版改了什么'),
+    createdAt: { type: 'number', description: '提交时刻（毫秒时间戳）' },
+    createdByAgentId: STRING('提交这一版的成员会话 ID'),
+    contentPath: STRING('产物内容位置'),
+    derivedFrom: STRING('派生来源（可选）'),
+    reviews: {
+      type: 'array',
+      items: objectSchema({
+        reviewer: STRING('评审人会话 ID'),
+        verdict: { type: 'string', enum: ['approve', 'request_changes'] },
+        comment: STRING('评审意见（可选）'),
+        at: { type: 'number', description: '评审时刻（毫秒时间戳）' },
+      }),
+    },
+  })
+  const ARTIFACT_OUTPUT = objectSchema({
+    artifactId: STRING('产物 ID'),
+    taskId: STRING('任务 ID'),
+    name: STRING('产物名称'),
+    category: STRING('分类'),
+    createdByAgentId: STRING('首个版本的提交者会话 ID'),
+    status: STATUS_ENUM,
+    currentVersion: { type: 'number', description: '当前版本号' },
+    versions: { type: 'array', items: ARTIFACT_VERSION_OUTPUT },
+  })
+
+  interface ArtifactCaller {
+    task: SocietyTask
+    /** 调用方是不是创建该任务的会话（root）。 */
+    isRoot: boolean
+    /** 调用方是不是该任务的成员。 */
+    isMember: boolean
+    /** 该任务的成员数（含尚未启动的预留行）：≥2 算多人任务。 */
+    memberCount: number
+  }
+
+  /**
+   * 以此刻的记录判定调用方在任务里的身份。只调不入队的读方法，
+   * 所以能安全地在产物写队列的守卫里调用（守卫里调排队方法会自锁）。
+   */
+  async function artifactCaller(deps: SocietyToolDeps, callerId: string, taskId: string): Promise<ArtifactCaller> {
+    const task = await deps.tasks.read(taskId)
+    const bindings = await deps.agents.listByTask(task.id)
+    return {
+      task,
+      isRoot: task.rootSessionId !== undefined && task.rootSessionId === callerId,
+      isMember: bindings.some((binding) => binding.childId === callerId),
+      memberCount: bindings.length,
+    }
+  }
+
+  function requireOpenTask(task: SocietyTask): void {
+    if (task.status !== 'open') {
+      throw new SocietyError('CONFLICT', `任务已关闭，不能再改动产物: ${task.id}`)
+    }
+  }
+
+  const submitArtifact: ToolDefinition = {
+    name: 'society_submit_artifact',
+    description:
+      '登记你的产出（任务成员专用）。同名产物加一个新版本（新版本回到待审 draft），异名则新建。changeSummary 写清这一版改了什么，contentPath 写产物内容在哪，derivedFrom 注明派生来源。提交者以调用会话为准，不接受参数指定。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        name: STRING('产物名称（同一任务内同名即同一产物的不同版本）'),
+        category: STRING('分类（如 report / code / design；建后不改）'),
+        changeSummary: STRING('这一版改了什么'),
+        contentPath: STRING('产物内容位置（如工作区里的文件路径）'),
+        derivedFrom: STRING('派生来源：基于哪个产物或版本改的（可选）'),
+      },
+      ['taskId', 'name', 'category', 'changeSummary', 'contentPath'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        artifactId: STRING('产物 ID'),
+        taskId: STRING('任务 ID'),
+        name: STRING('产物名称'),
+        category: STRING('分类'),
+        version: { type: 'number', description: '这次提交的版本号' },
+        status: STATUS_ENUM,
+        createdByAgentId: STRING('这一版的提交者会话 ID'),
+        created: { type: 'boolean', description: 'true 新建了产物；false 给已有产物加了新版本' },
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_submit_artifact 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const callerId = callerIdOf(exec)
+      const { artifact, version, created } = await deps.artifacts.submit(
+        {
+          taskId,
+          name: requireText(input.name, 'name', 200),
+          category: requireText(input.category, 'category', 64),
+          changeSummary: requireText(input.changeSummary, 'changeSummary', 2_000),
+          contentPath: requireText(input.contentPath, 'contentPath', 2_000),
+          derivedFrom: optionalText(input.derivedFrom, 'derivedFrom', 200),
+          // 提交者从调用会话反查：模型传什么都不改变它。
+          agentId: callerId,
+        },
+        async () => {
+          const caller = await artifactCaller(deps, callerId, taskId)
+          requireOpenTask(caller.task)
+          if (!caller.isMember) {
+            throw new SocietyError(
+              'FORBIDDEN',
+              `只有任务 ${taskId} 的成员可以提交产物（创建任务的 root 会话不是成员）`,
+            )
+          }
+        },
+      )
+      return {
+        artifactId: artifact.id,
+        taskId: artifact.taskId,
+        name: artifact.name,
+        category: artifact.category,
+        version: version.version,
+        status: version.status,
+        createdByAgentId: version.createdByAgentId,
+        created,
+      }
+    },
+  }
+
+  const reviewArtifact: ToolDefinition = {
+    name: 'society_review_artifact',
+    description:
+      '评审产物的当前版本。approve → approved；request_changes → 退回 draft 并留下评审意见。多人任务里不能批准自己提交的版本；已定稿的版本不能再审。任务成员与创建该任务的会话可调用。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        artifactId: STRING('产物 ID'),
+        verdict: { type: 'string', enum: ['approve', 'request_changes'], description: '评审结论' },
+        comment: STRING('评审意见（可选；退回时建议写清要改什么）'),
+      },
+      ['taskId', 'artifactId', 'verdict'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        artifactId: STRING('产物 ID'),
+        taskId: STRING('任务 ID'),
+        version: { type: 'number', description: '被评审的版本号（当前版本）' },
+        status: STATUS_ENUM,
+        reviewer: STRING('评审人会话 ID'),
+        verdict: { type: 'string', enum: ['approve', 'request_changes'] },
+        comment: STRING('评审意见（可选）'),
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_review_artifact 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const artifactId = requireText(input.artifactId, 'artifactId', 81)
+      const verdict = input.verdict
+      if (verdict !== 'approve' && verdict !== 'request_changes') {
+        throw new SocietyError('INVALID_INPUT', `verdict 必须是 approve 或 request_changes: ${String(verdict)}`)
+      }
+      const comment = optionalText(input.comment, 'comment', 2_000)
+      const callerId = callerIdOf(exec)
+      const { artifact, version } = await deps.artifacts.review(
+        { taskId, artifactId, verdict, comment, reviewerId: callerId },
+        async (_artifact, target) => {
+          const caller = await artifactCaller(deps, callerId, taskId)
+          requireOpenTask(caller.task)
+          if (!caller.isMember && !caller.isRoot) {
+            throw new SocietyError('FORBIDDEN', `只有任务 ${taskId} 的成员或创建它的会话可以评审产物`)
+          }
+          // 只禁自批：作者可以对自己提交的版本提修改意见。
+          if (verdict === 'approve' && caller.memberCount >= 2 && target.createdByAgentId === callerId) {
+            throw new SocietyError('FORBIDDEN', '多人任务里不能批准自己提交的版本，请交给别的成员评审')
+          }
+        },
+      )
+      return {
+        artifactId: artifact.id,
+        taskId: artifact.taskId,
+        version: version.version,
+        status: version.status,
+        reviewer: callerId,
+        verdict,
+        ...(comment === undefined ? {} : { comment }),
+      }
+    },
+  }
+
+  const finalizeArtifact: ToolDefinition = {
+    name: 'society_finalize_artifact',
+    description:
+      '把产物的当前版本定稿（final）。只有创建该任务的会话（root）能调用，且当前版本必须已通过评审（approved）；已经定稿的原样返回。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        artifactId: STRING('产物 ID'),
+      },
+      ['taskId', 'artifactId'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        artifactId: STRING('产物 ID'),
+        taskId: STRING('任务 ID'),
+        version: { type: 'number', description: '定稿的版本号（当前版本）' },
+        status: STATUS_ENUM,
+        alreadyFinal: { type: 'boolean', description: 'true 表示本来就是 final，本次没有改动' },
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_finalize_artifact 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const artifactId = requireText(input.artifactId, 'artifactId', 81)
+      const callerId = callerIdOf(exec)
+      const { artifact, version, alreadyFinal } = await deps.artifacts.finalize({ taskId, artifactId }, async () => {
+        const caller = await artifactCaller(deps, callerId, taskId)
+        requireOpenTask(caller.task)
+        if (!caller.isRoot) {
+          throw new SocietyError('FORBIDDEN', `只有创建任务 ${taskId} 的会话（root）可以定稿产物`)
+        }
+      })
+      return {
+        artifactId: artifact.id,
+        taskId: artifact.taskId,
+        version: version.version,
+        status: version.status,
+        alreadyFinal,
+      }
+    },
+  }
+
+  const listArtifacts: ToolDefinition = {
+    name: 'society_list_artifacts',
+    description:
+      '列出任务下的产物（含版本链与评审记录）。可按 category、status 过滤；读不出来的产物文件会在 problems 里如实列出。任务关闭后仍可查看。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        category: STRING('只看这个分类（可选）'),
+        status: { type: 'string', enum: ['draft', 'approved', 'final'], description: '只看当前版本处于这个状态的产物（可选）' },
+      },
+      ['taskId'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        taskId: STRING('任务 ID'),
+        artifacts: { type: 'array', items: ARTIFACT_OUTPUT },
+        problems: PROBLEMS_OUTPUT,
+      }),
+    ),
+    async execute(args) {
+      const input = asObject(args, 'society_list_artifacts 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const category = optionalText(input.category, 'category', 64)
+      const status = input.status
+      if (status !== undefined && status !== 'draft' && status !== 'approved' && status !== 'final') {
+        throw new SocietyError('INVALID_INPUT', `status 必须是 draft、approved 或 final: ${String(status)}`)
+      }
+      const { artifacts, problems } = await deps.artifacts.list({ taskId, category, status })
+      return { taskId, artifacts: artifacts.map(projectArtifact), problems }
+    },
+  }
+
+  return [
+    createTask,
+    closeTask,
+    createRole,
+    deleteRole,
+    listRoles,
+    createAgent,
+    sendMessage,
+    listAgents,
+    submitArtifact,
+    reviewArtifact,
+    finalizeArtifact,
+    listArtifacts,
+  ]
 }

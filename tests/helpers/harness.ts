@@ -1,9 +1,10 @@
 /**
- * 测试装配：内存文件系统 + 三个存储 + 假宿主（subagents）。
+ * 测试装配：内存文件系统 + 四个存储 + 假宿主（subagents）。
  * 宿主调用一律走 fake，不拉真实宿主。
  */
 
 import { createAgentRegistry } from '../../src/society/agent-registry.ts'
+import { createArtifactStore } from '../../src/society/artifact-store.ts'
 import { createWriteQueue } from '../../src/society/fs.ts'
 import { createRoleStore } from '../../src/society/role-store.ts'
 import {
@@ -13,7 +14,7 @@ import {
 } from '../../src/society/session-lifecycle.ts'
 import { createTaskLedger } from '../../src/society/task-ledger.ts'
 import { buildSocietyTools, type ToolDefinition } from '../../src/society/tools.ts'
-import type { AgentRegistry, RoleStore, TaskLedger } from '../../src/society/types.ts'
+import type { AgentRegistry, ArtifactStore, RoleStore, TaskLedger } from '../../src/society/types.ts'
 import { MemoryFs } from './memory-fs.ts'
 
 export const DATA_DIR = '/data'
@@ -79,6 +80,7 @@ export interface Harness {
   tasks: TaskLedger
   roles: RoleStore
   agents: AgentRegistry
+  artifacts: ArtifactStore
   host: FakeSubagents
   lifecycle: SessionLifecycle
   tools: ToolDefinition[]
@@ -100,14 +102,21 @@ export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
   const identityQueue = createWriteQueue()
   const roles = createRoleStore(DATA_DIR, { fs, queue: identityQueue })
   const agents = createAgentRegistry(DATA_DIR, { fs, now: () => 1_700_000_000_000 + taskSeq, queue: identityQueue })
+  let artifactSeq = 0
+  const artifacts = createArtifactStore(DATA_DIR, {
+    fs,
+    ledger: tasks,
+    now: () => 1_700_000_000_000 + ++artifactSeq,
+  })
   const host = new FakeSubagents()
   const lifecycle = createSessionLifecycle({ subagents: () => host })
-  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle })
+  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle, artifacts })
   return {
     fs,
     tasks,
     roles,
     agents,
+    artifacts,
     host,
     lifecycle,
     tools,
@@ -127,7 +136,11 @@ export async function seedTaskAndRole(
   h: Harness,
   role: { name?: string; description?: string; promptBody?: string } = {},
 ): Promise<{ taskId: string; roleId: string }> {
-  const task = await h.tasks.create({ title: '实现登录接口', goal: '登录接口可用且有测试' })
+  const task = await h.tasks.create({
+    title: '实现登录接口',
+    goal: '登录接口可用且有测试',
+    rootSessionId: h.exec.agent.id,
+  })
   const created = await h.roles.create({
     name: role.name ?? '编码员',
     description: role.description ?? '按规格写代码并自测',
