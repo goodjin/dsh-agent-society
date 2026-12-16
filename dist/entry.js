@@ -3035,10 +3035,22 @@ const COLLABORATION_RULES = [
 /** 领域宪章（M1 占位常量）：Agent Society 的基本约定。 */
 const DOMAIN_CHARTER = ["本任务由 Agent Society 编排：一个任务由若干角色组成，每个成员是一个独立会话。", "成员各守职责，结论要可核对；不确定就说不确定，不把猜测写成事实。"].join("\n");
 /**
-* 渲染公共段。template 是 context-template.md 全文（没有则传 undefined）。
+* 看板摘要：BOARD.md 四个固定栏目里填了内容的那些（还是占位文字的栏目不列）。帖子不进摘要。
+* 一个栏目都没填时返回 undefined，公共段里就不出这一节。
+*/
+function renderBoardSummary(sections, placeholders = BOARD_PLACEHOLDERS) {
+	const filled = sections.filter((section) => section.content.trim() !== "" && !placeholders.includes(section.content.trim()));
+	if (filled.length === 0) return void 0;
+	return filled.map((section) => `- ${section.title}：${section.content.trim()}`).join("\n");
+}
+/** BOARD.md 四个栏目没填时的占位文字（与 board-doc.ts 的 BOARD_SECTIONS.empty 一致）。 */
+const BOARD_PLACEHOLDERS = ["（待填写）", "（暂无）"];
+/**
+* 渲染公共段。template 是 context-template.md 全文（没有则传 undefined）；
+* boardSummary 是 renderBoardSummary 的结果（没有则传 undefined）。
 * 只做首尾空行裁剪，不改写内容。
 */
-function renderSharedContext(task, template) {
+function renderSharedContext(task, template, boardSummary) {
 	const lines = [
 		"# 任务说明",
 		`- 任务 ID：${task.id}`,
@@ -3054,6 +3066,7 @@ function renderSharedContext(task, template) {
 	];
 	const trimmed = template?.replace(/^\n+/, "").replace(/\n+$/, "");
 	if (trimmed !== void 0 && trimmed.trim() !== "") lines.push("", "## 任务上下文", trimmed);
+	if (boardSummary !== void 0 && boardSummary.trim() !== "") lines.push("", "## 看板摘要（root 填写的目标 / 决策 / 分工 / 规则；帖子要用 society_board_read 看）", boardSummary);
 	return lines.join("\n");
 }
 
@@ -3224,6 +3237,17 @@ function createTaskLedger(dataDir, deps = {}) {
 				return next;
 			});
 		},
+		async bumpContextVersion(taskId) {
+			return enqueue(async () => {
+				const task = await readTask(taskId);
+				const bumped = {
+					...task,
+					contextVersion: task.contextVersion + 1
+				};
+				await writeTask(bumped);
+				return bumped;
+			});
+		},
 		async sharedContext(taskId) {
 			const task = await readTask(taskId);
 			const key = `${task.id}@${task.contextVersion}`;
@@ -3232,7 +3256,8 @@ function createTaskLedger(dataDir, deps = {}) {
 				contextVersion: task.contextVersion,
 				text: cached
 			};
-			const text = renderSharedContext(task, await readTemplate(task.id));
+			const boardSections$1 = deps.board === void 0 ? [] : await deps.board.readSections(task.id);
+			const text = renderSharedContext(task, await readTemplate(task.id), renderBoardSummary(boardSections$1));
 			snapshots.set(key, text);
 			return {
 				contextVersion: task.contextVersion,
@@ -3438,6 +3463,8 @@ const COMMENT_MAX = 2e3;
 const AGENT_ID_MAX = 160;
 const SEQ_MAX$1 = 999999999;
 /** 产物 ID：<taskId>-a<seq>。taskId 取「最后一个 -a<数字>」之前的部分，挡住路径穿越。 */
+/** 原子写留下的临时文件名：<目标文件名>.tmp-<pid>-<序号>（见 fs.ts 的 atomicWrite）。 */
+const ORPHAN_TEMP_PATTERN = /^(.+)\.tmp-([0-9]+)-([0-9]+)$/;
 const ARTIFACT_ID_PATTERN = /^([A-Za-z0-9][A-Za-z0-9-]{0,63})-a([1-9][0-9]{0,8})$/;
 function parseArtifactId(value) {
 	const match = ARTIFACT_ID_PATTERN.exec(value);
@@ -3659,6 +3686,12 @@ function createArtifactStore(dataDir, deps) {
 				const version = currentVersionOf(artifact);
 				if (version.status === "final") throw new SocietyError("CONFLICT", `产物「${artifact.name}」当前版本已定稿，不能再评审；要改请提交新版本`);
 				await guard?.(artifact, version);
+				const last = version.reviews.at(-1);
+				if (last !== void 0 && last.reviewer === reviewerId && last.verdict === verdict && last.comment === comment) return {
+					artifact,
+					version,
+					duplicate: true
+				};
 				const review = {
 					reviewer: reviewerId,
 					verdict,
@@ -3674,7 +3707,8 @@ function createArtifactStore(dataDir, deps) {
 				await writeArtifact(nextArtifact);
 				return {
 					artifact: nextArtifact,
-					version: next
+					version: next,
+					duplicate: false
 				};
 			});
 		},
@@ -3722,9 +3756,20 @@ function createArtifactStore(dataDir, deps) {
 		async reconcile() {
 			const attached = [];
 			const missing = [];
+			const removedTemp = [];
 			for (const task of await ledger.list()) {
 				const listed = new Set(task.artifacts);
 				const { artifacts, names } = await scan(task.id);
+				for (const name$1 of names) {
+					const match = ORPHAN_TEMP_PATTERN.exec(name$1);
+					if (match === null || match[2] === String(process.pid)) continue;
+					try {
+						await fs.remove(join(artifactsDir(task.id), name$1));
+						removedTemp.push(name$1);
+					} catch (error) {
+						console.warn(`[dsh-agent-society] 清理临时文件失败 ${name$1}: ${messageOf$1(error)}`);
+					}
+				}
 				for (const artifact of artifacts) {
 					if (listed.has(artifact.id)) continue;
 					await ledger.attachArtifact(task.id, artifact.id);
@@ -3734,7 +3779,8 @@ function createArtifactStore(dataDir, deps) {
 			}
 			return {
 				attached,
-				missing
+				missing,
+				removedTemp
 			};
 		}
 	};
@@ -3974,6 +4020,9 @@ function createBoardStore(deps) {
 		};
 	};
 	return {
+		async readSections(taskId) {
+			return boardSections(await readBoard(requireTaskId(taskId)));
+		},
 		async read(taskId, sinceSeq) {
 			const id = requireTaskId(taskId);
 			let since = 0;
@@ -3996,7 +4045,7 @@ function createBoardStore(deps) {
 			const sectionId = requireSection(section);
 			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
 			if (content.length > SECTION_MAX) throw new SocietyError("INVALID_INPUT", `content 超过 ${SECTION_MAX} 个字符`);
-			return enqueue(async () => {
+			const result = await enqueue(async () => {
 				const blocks = await readBoard(id);
 				await guard?.();
 				const next = replaceBoardSection(blocks, sectionId, content);
@@ -4007,6 +4056,8 @@ function createBoardStore(deps) {
 					changed: next.changed
 				};
 			});
+			if (result.changed) await deps.ledger?.bumpContextVersion(id);
+			return result;
 		},
 		async post(taskId, input, guard) {
 			const id = requireTaskId(taskId);
@@ -4209,6 +4260,54 @@ function createRoleStore(dataDir, deps = {}) {
 }
 
 //#endregion
+//#region src/society/root-guidance.ts
+/** 指引文件名（<dataDir> 根下）。 */
+const ROOT_PRESET_FILE = "root-preset.md";
+/** 内置默认指引正文（root-preset.md 收录同一份；测试断言两者一致）。 */
+const ROOT_GUIDANCE = [
+	"## 组队：三种方式怎么选",
+	"用 society_create_agent 起成员，它的 mode 决定组队方式：",
+	"- spawn（默认）：全新会话，成员只知道本任务的公共上下文和 briefing 里的一次性交办。任务讲得清楚就用它；交办要写全：目标、约束、验收条件、材料在哪。",
+	"- fork：成员继承你当前会话的上下文，沿用你的预设，不能另选预设。你已经聊了很多背景时用它；关键结论仍要写进 briefing。",
+	"- clone：成员带上本任务另一位成员最近的对话摘录，不是等价克隆，看不到工具调用与工具输出。接手别人做到一半的活时用它。",
+	"",
+	"## 公共上下文",
+	"- 规则、契约这类所有成员都要知道的事写进任务上下文模板（society_update_task_context），不要在每条 briefing 里重复；已启动的成员不会自动收到新内容。",
+	"- 目标、已定的决策、分工、规则写进看板栏目（society_board_update，只有你能改），它们会进之后创建的每个成员的启动提示词。",
+	"",
+	"## 沟通",
+	"- 对成员追加要求或答复：society_send_message。你不是成员，不能用 society_message_member。",
+	"- 成员之间点对点直发只表示「进了对方收件箱」，不代表已读或已处理；要留痕、让全任务都看得到的事（公告、决策、提问、进展）发看板 society_board_post。",
+	"",
+	"## 收口（你负责）",
+	"- 成员有产出时，让它用 society_submit_artifact 登记；评审用 society_review_artifact，不要批准自己提交的版本；定稿用 society_finalize_artifact，只由你做。",
+	"- 成员报告先看结论与证据；没验证的部分如实转达用户，不替用户验收、不替用户拍板。",
+	"- 任务做完用 society_close_task 关闭，关闭后只读。"
+].join("\n");
+/** 种入用的文件内容：内置指引正文本身（用户可改）。 */
+function defaultRootPresetFile() {
+	return `${ROOT_GUIDANCE}\n`;
+}
+/**
+* 读 <dataDir>/root-preset.md：没有就种入内置默认；有就读用户的那一份，永不覆盖。
+* 读失败或内容为空时用内置默认（种入失败也只退回内置默认，不挡装载）。
+*/
+async function loadRootGuidance(fs, dataDir) {
+	const path = join(dataDir, ROOT_PRESET_FILE);
+	try {
+		const existing = await fs.readFile(path);
+		return existing.trim() === "" ? ROOT_GUIDANCE : existing;
+	} catch (error) {
+		if (error?.code !== "ENOENT") return ROOT_GUIDANCE;
+	}
+	try {
+		await fs.mkdirp(dataDir);
+		await fs.writeFile(path, defaultRootPresetFile());
+	} catch {}
+	return ROOT_GUIDANCE;
+}
+
+//#endregion
 //#region src/society/session-lifecycle.ts
 function createSessionLifecycle(deps) {
 	const requireHost = () => {
@@ -4330,12 +4429,18 @@ function messageOf(error) {
 function apply(ctx, rawConfig) {
 	const config = rawConfig ?? {};
 	const dataDir = typeof config.dataDir === "string" && config.dataDir.trim() !== "" ? config.dataDir.trim() : join(homedir(), ".dsh", "agent-society");
-	const tasks = createTaskLedger(dataDir);
+	const ledgerDeps = {};
+	const tasks = createTaskLedger(dataDir, ledgerDeps);
 	const identityQueue = createWriteQueue();
 	const roles = createRoleStore(dataDir, { queue: identityQueue });
 	const agents = createAgentRegistry(dataDir, { queue: identityQueue });
 	const artifacts = createArtifactStore(dataDir, { ledger: tasks });
-	const board = createBoardStore({ dataDir });
+	const board = createBoardStore({
+		dataDir,
+		ledger: tasks
+	});
+	ledgerDeps.board = board;
+	const rootGuidance = loadRootGuidance(nodeFs(), dataDir);
 	let subagentsFace;
 	let sessionQueryFace;
 	const service = {
@@ -4372,11 +4477,18 @@ function apply(ctx, rawConfig) {
 					return live;
 				}
 			}
-		})
+		}),
+		get rootGuidance() {
+			return loadedGuidance;
+		}
 	};
-	artifacts.reconcile().then(({ attached, missing }) => {
-		if (attached.length === 0 && missing.length === 0) return;
-		console.warn(`[dsh-agent-society] 产物启动对账：补登记 ${attached.join("、") || "无"}；登记了但文件不在 ${missing.join("、") || "无"}`);
+	let loadedGuidance = ROOT_GUIDANCE;
+	rootGuidance.then((text) => {
+		loadedGuidance = text;
+	}, (error) => console.warn(`[dsh-agent-society] 读取 ${ROOT_PRESET_FILE} 失败，用内置指引: ${messageOf(error)}`));
+	artifacts.reconcile().then(({ attached, missing, removedTemp }) => {
+		if (attached.length === 0 && missing.length === 0 && removedTemp.length === 0) return;
+		console.warn(`[dsh-agent-society] 产物启动对账：补登记 ${attached.join("、") || "无"}；登记了但文件不在 ${missing.join("、") || "无"}；清掉残留临时文件 ${removedTemp.length} 个`);
 	}, (error) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`));
 	const ctxAny = ctx;
 	const globalRoot = ctxAny[Symbol.for("cordis.root")];
