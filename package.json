@@ -23,7 +23,8 @@
   "files": [
     "src",
     "dist",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "root-preset.md"
   ],
   "scripts": {
     "build": "tsdown",

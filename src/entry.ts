@@ -1,8 +1,8 @@
 /**
  * 宿主根服务行入口（`@goodjin2/dsh-agent-society`）。
  *
- * 负责建五个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
- * AgentRegistry / ArtifactStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
+ * 负责建六个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
+ * AgentRegistry / ArtifactStore / BoardStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
  * 本行不做按会话的事：没有系统提示词注入，没有监听。
  */
 
@@ -14,11 +14,17 @@ import Schema from '@deepseek-ai/schemastery'
 
 import { createAgentRegistry } from './society/agent-registry.ts'
 import { createArtifactStore } from './society/artifact-store.ts'
+import { createBoardStore } from './society/board-store.ts'
 import { createWriteQueue } from './society/fs.ts'
 import { createRoleStore } from './society/role-store.ts'
-import { createSessionLifecycle, type SessionLifecycle, type SubagentsFace } from './society/session-lifecycle.ts'
+import {
+  createSessionLifecycle,
+  type SessionLifecycle,
+  type SessionQueryFace,
+  type SubagentsFace,
+} from './society/session-lifecycle.ts'
 import { createTaskLedger } from './society/task-ledger.ts'
-import type { AgentRegistry, ArtifactStore, RoleStore, TaskLedger } from './society/types.ts'
+import type { AgentRegistry, ArtifactStore, BoardStore, RoleStore, TaskLedger } from './society/types.ts'
 
 /** 插件名：必须恰好等于包名（裸包名行同时是宿主根服务行）。 */
 export const name = '@goodjin2/dsh-agent-society'
@@ -37,6 +43,7 @@ export interface AgentSocietyService {
   roles: RoleStore
   agents: AgentRegistry
   artifacts: ArtifactStore
+  board: BoardStore
   lifecycle: SessionLifecycle
 }
 
@@ -54,6 +61,11 @@ function isSubagentsFace(value: unknown): value is SubagentsFace {
     typeof face.startActivation === 'function' &&
     typeof face.sendMessage === 'function'
   )
+}
+
+function isSessionQueryFace(value: unknown): value is SessionQueryFace {
+  const face = value as Partial<SessionQueryFace> | null | undefined
+  return face !== null && face !== undefined && typeof face.readSurface === 'function'
 }
 
 function messageOf(error: unknown): string {
@@ -74,10 +86,12 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const roles = createRoleStore(dataDir, { queue: identityQueue })
   const agents = createAgentRegistry(dataDir, { queue: identityQueue })
   const artifacts = createArtifactStore(dataDir, { ledger: tasks })
+  const board = createBoardStore({ dataDir })
 
   // 宿主子代理服务：机会式依赖。行不声明 subagents（缺它时整行会停在待装载），
   // 而是在调用时现取；取不到就让 create_agent / send_message 明确报 HOST_UNAVAILABLE。
   let subagentsFace: SubagentsFace | undefined
+  let sessionQueryFace: SessionQueryFace | undefined
   const lifecycle = createSessionLifecycle({
     subagents: () => {
       if (subagentsFace !== undefined) return subagentsFace
@@ -94,9 +108,24 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       }
       return undefined
     },
+    // 会话查询服务（clone 读源成员的会话表面用）：同样是机会式依赖，取不到时 clone 明确报 HOST_UNAVAILABLE。
+    sessionQuery: () => {
+      if (sessionQueryFace !== undefined) return sessionQueryFace
+      let live: unknown
+      try {
+        live = ctx.get?.('sessionQuery')
+      } catch {
+        live = undefined
+      }
+      if (isSessionQueryFace(live)) {
+        sessionQueryFace = live
+        return live
+      }
+      return undefined
+    },
   })
 
-  const service: AgentSocietyService = { dataDir, tasks, roles, agents, artifacts, lifecycle }
+  const service: AgentSocietyService = { dataDir, tasks, roles, agents, artifacts, board, lifecycle }
 
   // 启动对账：补登记「有文件、没登记」的产物（只增不减）；失败只警告，不挡装载。
   void artifacts.reconcile().then(
@@ -148,6 +177,17 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       })
     }),
   )
+  track(
+    ctx.inject?.(['sessionQuery'], (child) => {
+      const sessionQuery = (child as { sessionQuery?: unknown }).sessionQuery
+      if (isSessionQueryFace(sessionQuery)) sessionQueryFace = sessionQuery
+      // per-inject 清理：fiber 卸载（服务变化/消失）时只清本次注入的这一份。
+      const injected = sessionQuery
+      ;(child as { effect?: (factory: () => unknown) => unknown }).effect?.(() => () => {
+        if (sessionQueryFace === injected) sessionQueryFace = undefined
+      })
+    }),
+  )
 
   return () => {
     for (const fiber of fibers) {
@@ -166,5 +206,6 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       console.warn(`[dsh-agent-society] 撤销根服务失败: ${messageOf(error)}`)
     }
     subagentsFace = undefined
+    sessionQueryFace = undefined
   }
 }

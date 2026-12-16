@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createTaskLedger } from '../src/society/task-ledger.ts'
+import { SocietyError } from '../src/society/types.ts'
 import { gateFirstRead, MemoryFs } from './helpers/memory-fs.ts'
 
 const DIR = '/data'
@@ -158,5 +159,57 @@ describe('TaskLedger', () => {
     expect((await tasks.read('task-1')).artifacts).toEqual(['task-1-a1', 'task-1-a2'])
     await expect(tasks.attachArtifact('task-1', '../x')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
     await expect(tasks.attachArtifact('task-1', 'a/b')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+  })
+})
+
+
+describe('TaskLedger · writeContextTemplate（公共上下文模板）', () => {
+  it('守卫看到此刻的任务记录；抛错则什么都不写、版本不变', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
+
+    let seen: unknown
+    await expect(
+      tasks.writeContextTemplate('task-1', '新内容', (task) => {
+        seen = task
+        throw new SocietyError('FORBIDDEN', '不行')
+      }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+    expect(seen).toMatchObject({ id: 'task-1', status: 'open', contextVersion: 1 })
+    expect(fs.files.has(TEMPLATE_PATH)).toBe(false)
+    expect(await tasks.readContextTemplate('task-1')).toBeUndefined()
+    expect((await tasks.read('task-1')).contextVersion).toBe(1)
+  })
+
+  it('守卫通过：内容变了才写盘并 bump 版本；没变不 bump；写空串是清空（也算变化）', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
+
+    const first = await tasks.writeContextTemplate('task-1', '接口契约：POST /login')
+    expect(first.contextVersion).toBe(2)
+    expect(await tasks.readContextTemplate('task-1')).toBe('接口契约：POST /login')
+
+    const same = await tasks.writeContextTemplate('task-1', '接口契约：POST /login')
+    expect(same.contextVersion).toBe(2)
+
+    const cleared = await tasks.writeContextTemplate('task-1', '')
+    expect(cleared.contextVersion).toBe(3)
+    expect(await tasks.readContextTemplate('task-1')).toBe('')
+    expect((await tasks.read('task-1')).contextVersion).toBe(3)
+  })
+
+  it('任务不存在 → NOT_FOUND；content 不是字符串 → INVALID_INPUT', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G', rootSessionId: 'parent-session' })
+
+    await expect(tasks.writeContextTemplate('task-9', 'x')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(
+      tasks.writeContextTemplate('task-1', 42 as unknown as string),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(fs.files.has(TEMPLATE_PATH)).toBe(false)
   })
 })

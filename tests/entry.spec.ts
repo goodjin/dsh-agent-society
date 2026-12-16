@@ -66,12 +66,13 @@ describe('三行入口', () => {
     expect(service.agents).toBeDefined()
     expect(service.artifacts).toBeDefined()
     expect(service.lifecycle).toBeDefined()
+    expect(service.board).toBeDefined()
 
     dispose()
     expect(root.provided.agentSociety).toBeUndefined()
   })
 
-  it('端到端（真实盘）：根服务 → 工具行注册十二条 → 建任务、建角色、起成员、续投', async () => {
+  it('端到端（真实盘）：根服务 → 工具行注册十七条 → 建任务、建角色、起成员、续投', async () => {
     const { ctx, root } = fakeCtx()
     const dataDir = tempDir()
     applyEntry(ctx, { dataDir })
@@ -82,7 +83,7 @@ describe('三行入口', () => {
       tools: { register: (definition) => (registered.push(definition), () => undefined) },
       agentSociety: service,
     })
-    expect(registered.map((tool) => tool.name)).toHaveLength(12)
+    expect(registered.map((tool) => tool.name)).toHaveLength(17)
     expect(registered.every((tool) => tool.name.startsWith('society_'))).toBe(true)
 
     const host = new FakeSubagents()

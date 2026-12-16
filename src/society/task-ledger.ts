@@ -193,10 +193,12 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
 
     readContextTemplate: readTemplate,
 
-    async writeContextTemplate(taskId, content) {
+    async writeContextTemplate(taskId, content, guard) {
       if (typeof content !== 'string') throw new SocietyError('INVALID_INPUT', 'content 必须是字符串')
       return enqueue(async () => {
         const task = await readTask(taskId)
+        // 守卫看到的是此刻的任务记录（身份、是否已关闭都在这里判）；抛错则什么都不写。
+        await guard?.(task)
         const current = await readTemplate(task.id)
         if (current === content) return task
         await atomicWrite(fs, templatePath(task.id), content)

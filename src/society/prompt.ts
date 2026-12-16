@@ -54,10 +54,14 @@ export function renderSharedContext(task: SharedTaskInfo, template: string | und
   return lines.join('\n')
 }
 
-/** 渲染个体段：角色名 + 摘要 + 职责正文 + 本次交办。 */
+/**
+ * 渲染个体段：角色名 + 摘要 + 职责正文 + 本次交办（+ clone 带入的上下文摘录，末尾）。
+ * carried 是 clone-context.ts 产出的整段文本（含自己的小标题），spawn / fork 不传。
+ */
 export function renderIndividualContext(
   role: Pick<import('./types.ts').RoleTemplate, 'name' | 'description' | 'promptBody'>,
   briefing: string | undefined,
+  carried?: string,
 ): string {
   const lines = [`# 你的角色：${role.name}`]
   const description = role.description.trim()
@@ -65,6 +69,8 @@ export function renderIndividualContext(
   lines.push('', role.promptBody.trim())
   const task = briefing?.trim()
   if (task !== undefined && task !== '') lines.push('', '## 本次交办', task)
+  const inherited = carried?.trim()
+  if (inherited !== undefined && inherited !== '') lines.push('', inherited)
   return lines.join('\n')
 }
 

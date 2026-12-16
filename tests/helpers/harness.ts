@@ -1,20 +1,22 @@
 /**
- * 测试装配：内存文件系统 + 四个存储 + 假宿主（subagents）。
+ * 测试装配：内存文件系统 + 各个存储 + 假宿主（subagents / sessionQuery）。
  * 宿主调用一律走 fake，不拉真实宿主。
  */
 
 import { createAgentRegistry } from '../../src/society/agent-registry.ts'
 import { createArtifactStore } from '../../src/society/artifact-store.ts'
+import { createBoardStore } from '../../src/society/board-store.ts'
 import { createWriteQueue } from '../../src/society/fs.ts'
 import { createRoleStore } from '../../src/society/role-store.ts'
 import {
   createSessionLifecycle,
   type SessionLifecycle,
+  type SessionQueryFace,
   type SubagentsFace,
 } from '../../src/society/session-lifecycle.ts'
 import { createTaskLedger } from '../../src/society/task-ledger.ts'
 import { buildSocietyTools, type ToolDefinition } from '../../src/society/tools.ts'
-import type { AgentRegistry, ArtifactStore, RoleStore, TaskLedger } from '../../src/society/types.ts'
+import type { AgentRegistry, ArtifactStore, BoardStore, RoleStore, TaskLedger } from '../../src/society/types.ts'
 import { MemoryFs } from './memory-fs.ts'
 
 export const DATA_DIR = '/data'
@@ -48,6 +50,13 @@ export class FakeSubagents implements SubagentsFace {
     if (typeof spec.label !== 'string' || spec.label === '') {
       throw new Error('session event "subagent/descriptor" carries non-JSON-serializable data')
     }
+    if (spec.provider !== 'spawn' && spec.provider !== 'fork') {
+      throw new Error(`NO_PROVIDER: unknown provider ${String(spec.provider)}`)
+    }
+    // 照真实宿主把关：fork 后端不支持另选预设（assertCapabilities → UNSUPPORTED_CAPABILITY）。
+    if (spec.provider === 'fork' && (spec.agentPreset !== undefined || spec.agentOptions?.agentPreset !== undefined)) {
+      throw new Error('UNSUPPORTED_CAPABILITY: fork provider does not support agentPreset')
+    }
     await this.onStart(spec)
     if (this.startError !== undefined) throw this.startError
     const result = this.resultFactory?.()
@@ -75,13 +84,35 @@ export class FakeSubagents implements SubagentsFace {
   }
 }
 
+/**
+ * 假宿主会话查询服务：记录每次 readSurface 的会话 ID，可按会话给事件、可注入失败。
+ * readSurface 是方法调用（真实实现内部用 this），所以这里也只以方法形式提供。
+ */
+export class FakeSessionQuery implements SessionQueryFace {
+  readonly calls: string[] = []
+  /** 会话 ID → 表面事件；没登记的会话返回空事件列表。 */
+  readonly surfaces = new Map<string, unknown[]>()
+  error: Error | undefined
+  /** 伪造返回值（默认按 surfaces 给）；用来测「宿主返回的形状不对」。 */
+  result: unknown
+
+  async readSurface(sessionId: string): Promise<{ events: unknown[] }> {
+    this.calls.push(sessionId)
+    if (this.error !== undefined) throw this.error
+    if (this.result !== undefined) return this.result as { events: unknown[] }
+    return { events: this.surfaces.get(sessionId) ?? [] }
+  }
+}
+
 export interface Harness {
   fs: MemoryFs
   tasks: TaskLedger
   roles: RoleStore
   agents: AgentRegistry
   artifacts: ArtifactStore
+  board: BoardStore
   host: FakeSubagents
+  sessionQuery: FakeSessionQuery
   lifecycle: SessionLifecycle
   tools: ToolDefinition[]
   tool(name: string): ToolDefinition
@@ -108,16 +139,21 @@ export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
     ledger: tasks,
     now: () => 1_700_000_000_000 + ++artifactSeq,
   })
+  let boardSeq = 0
+  const board = createBoardStore({ dataDir: DATA_DIR, fs, now: () => 1_700_000_000_000 + ++boardSeq })
   const host = new FakeSubagents()
-  const lifecycle = createSessionLifecycle({ subagents: () => host })
-  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle, artifacts })
+  const sessionQuery = new FakeSessionQuery()
+  const lifecycle = createSessionLifecycle({ subagents: () => host, sessionQuery: () => sessionQuery })
+  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle, artifacts, board })
   return {
     fs,
     tasks,
     roles,
     agents,
     artifacts,
+    board,
     host,
+    sessionQuery,
     lifecycle,
     tools,
     tool(name) {

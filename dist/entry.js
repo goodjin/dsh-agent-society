@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 
-//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -301,7 +301,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region node_modules/@deepseek-ai/cordis/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cordis/lib/index.js
 /** Ordered collection of disposable values with O(1) deletion by value. */
 var DisposableList = class {
 	sn = 0;
@@ -2298,7 +2298,7 @@ var Context = class Context$1 {
 };
 
 //#endregion
-//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -3059,18 +3059,18 @@ function renderSharedContext(task, template) {
 
 //#endregion
 //#region src/society/task-ledger.ts
-const TASKS_DIR$1 = "tasks";
+const TASKS_DIR$2 = "tasks";
 const TASK_FILE = "task.json";
 const TEMPLATE_FILE = "context-template.md";
 const WORKSPACE_DIR = "workspace";
-const TITLE_MAX = 200;
+const TITLE_MAX$1 = 200;
 const GOAL_MAX = 2e4;
 /** 任务 id 只允许字母数字与连字符（我们生成的是 uuid），挡住路径穿越。 */
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 function isTaskId(value) {
 	return TASK_ID_PATTERN.test(value);
 }
-function requireTaskId$1(value) {
+function requireTaskId$2(value) {
 	if (typeof value !== "string" || !TASK_ID_PATTERN.test(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
 	return value;
 }
@@ -3098,7 +3098,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? (() => randomUUID());
 	const enqueue = deps.queue ?? createWriteQueue();
-	const tasksDir = join(dataDir, TASKS_DIR$1);
+	const tasksDir = join(dataDir, TASKS_DIR$2);
 	const taskDir = (id) => join(tasksDir, id);
 	const taskPath = (id) => join(taskDir(id), TASK_FILE);
 	const templatePath = (id) => join(taskDir(id), TEMPLATE_FILE);
@@ -3108,7 +3108,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	const warned = /* @__PURE__ */ new Set();
 	const writeTask = (task) => atomicWrite(fs, taskPath(task.id), `${JSON.stringify(task, null, 2)}\n`);
 	const readTask = async (taskId) => {
-		const id = requireTaskId$1(taskId);
+		const id = requireTaskId$2(taskId);
 		const path = taskPath(id);
 		let text;
 		try {
@@ -3126,7 +3126,7 @@ function createTaskLedger(dataDir, deps = {}) {
 		return parseTask(path, parsed);
 	};
 	const readTemplate = async (taskId) => {
-		const id = requireTaskId$1(taskId);
+		const id = requireTaskId$2(taskId);
 		try {
 			return await fs.readFile(templatePath(id));
 		} catch (error) {
@@ -3136,7 +3136,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	};
 	return {
 		async create(input) {
-			const title = requireText(input.title, "title", TITLE_MAX).replace(/\s+/g, " ");
+			const title = requireText(input.title, "title", TITLE_MAX$1).replace(/\s+/g, " ");
 			const goal = requireText(input.goal, "goal", GOAL_MAX);
 			const rootSessionId = requireText(input.rootSessionId, "rootSessionId", 160);
 			const id = uuid();
@@ -3194,10 +3194,11 @@ function createTaskLedger(dataDir, deps = {}) {
 			});
 		},
 		readContextTemplate: readTemplate,
-		async writeContextTemplate(taskId, content) {
+		async writeContextTemplate(taskId, content, guard) {
 			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
 			return enqueue(async () => {
 				const task = await readTask(taskId);
+				await guard?.(task);
 				if (await readTemplate(task.id) === content) return task;
 				await atomicWrite(fs, templatePath(task.id), content);
 				const bumped = {
@@ -3209,7 +3210,7 @@ function createTaskLedger(dataDir, deps = {}) {
 			});
 		},
 		async attachArtifact(taskId, artifactId) {
-			const id = requireTaskId$1(taskId);
+			const id = requireTaskId$2(taskId);
 			const artifact = requireText(artifactId, "artifactId", 81);
 			if (!ARTIFACT_ID_SAFE.test(artifact)) throw new SocietyError("INVALID_INPUT", `非法产物 ID: ${artifact}`);
 			return enqueue(async () => {
@@ -3255,10 +3256,12 @@ function formatChildId(taskId, roleId, seq) {
 }
 const ROLE_ID_PATTERN = /^[\p{L}\p{N}_-]{1,64}$/u;
 const CHILD_ID_PATTERN = /^[\p{L}\p{N}_-]{1,160}$/u;
+const SESSION_ID_MAX = 160;
 function parseBinding(path, value) {
 	const row = value;
-	if (!(row !== null && typeof row === "object" && typeof row.childId === "string" && CHILD_ID_PATTERN.test(row.childId) && typeof row.taskId === "string" && typeof row.roleId === "string" && (row.phase === "reserved" || row.phase === "active") && typeof row.seq === "number" && Number.isInteger(row.seq) && row.seq >= 1 && typeof row.createdAt === "number" && Number.isFinite(row.createdAt))) throw new SocietyError("CORRUPT_RECORD", `成员绑定字段不完整或类型不对: ${path}`);
-	return {
+	const optionalString = (field) => row?.[field] === void 0 || typeof row[field] === "string" && row[field] !== "";
+	if (!(row !== null && typeof row === "object" && typeof row.childId === "string" && CHILD_ID_PATTERN.test(row.childId) && typeof row.taskId === "string" && typeof row.roleId === "string" && (row.phase === "reserved" || row.phase === "active") && typeof row.seq === "number" && Number.isInteger(row.seq) && row.seq >= 1 && typeof row.createdAt === "number" && Number.isFinite(row.createdAt) && optionalString("parentChildId") && optionalString("sourceAgentId"))) throw new SocietyError("CORRUPT_RECORD", `成员绑定字段不完整或类型不对: ${path}`);
+	const binding = {
 		childId: row.childId,
 		taskId: row.taskId,
 		roleId: row.roleId,
@@ -3266,6 +3269,9 @@ function parseBinding(path, value) {
 		seq: row.seq,
 		createdAt: row.createdAt
 	};
+	if (typeof row.parentChildId === "string") binding.parentChildId = row.parentChildId;
+	if (typeof row.sourceAgentId === "string") binding.sourceAgentId = row.sourceAgentId;
+	return binding;
 }
 function parseAgents(path, value) {
 	const raw = value?.agents;
@@ -3323,6 +3329,13 @@ function createAgentRegistry(dataDir, deps = {}) {
 			if (typeof input.taskId !== "string" || !isTaskId(input.taskId)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(input.taskId)}`);
 			if (typeof input.roleId !== "string" || !ROLE_ID_PATTERN.test(input.roleId)) throw new SocietyError("INVALID_INPUT", `非法角色 ID: ${String(input.roleId)}`);
 			const { taskId, roleId } = input;
+			const optionalSessionId = (value, field) => {
+				if (value === void 0) return void 0;
+				if (typeof value !== "string" || value === "" || value.length > SESSION_ID_MAX) throw new SocietyError("INVALID_INPUT", `${field} 必须是不超过 ${SESSION_ID_MAX} 个字符的非空字符串`);
+				return value;
+			};
+			const parentChildId = optionalSessionId(input.parentChildId, "parentChildId");
+			const sourceAgentId = optionalSessionId(input.sourceAgentId, "sourceAgentId");
 			return enqueue(async () => {
 				await guard?.();
 				const index = await readIndex();
@@ -3341,6 +3354,8 @@ function createAgentRegistry(dataDir, deps = {}) {
 					seq,
 					createdAt: now()
 				};
+				if (parentChildId !== void 0) binding.parentChildId = parentChildId;
+				if (sourceAgentId !== void 0) binding.sourceAgentId = sourceAgentId;
 				shard.sequences[roleId] = seq;
 				shard.agents[childId] = binding;
 				index.agents[childId] = binding;
@@ -3411,17 +3426,17 @@ function createAgentRegistry(dataDir, deps = {}) {
 
 //#endregion
 //#region src/society/artifact-store.ts
-const TASKS_DIR = "tasks";
+const TASKS_DIR$1 = "tasks";
 const ARTIFACTS_DIR = "artifacts";
 const RECORD_SUFFIX = ".json";
 const NAME_MAX$1 = 200;
-const CATEGORY_MAX = 64;
+const CATEGORY_MAX$1 = 64;
 const SUMMARY_MAX = 2e3;
 const PATH_MAX = 2e3;
 const DERIVED_FROM_MAX = 200;
 const COMMENT_MAX = 2e3;
 const AGENT_ID_MAX = 160;
-const SEQ_MAX = 999999999;
+const SEQ_MAX$1 = 999999999;
 /** 产物 ID：<taskId>-a<seq>。taskId 取「最后一个 -a<数字>」之前的部分，挡住路径穿越。 */
 const ARTIFACT_ID_PATTERN = /^([A-Za-z0-9][A-Za-z0-9-]{0,63})-a([1-9][0-9]{0,8})$/;
 function parseArtifactId(value) {
@@ -3436,7 +3451,7 @@ function parseArtifactId(value) {
 function currentVersionOf(artifact) {
 	return artifact.versions[artifact.versions.length - 1];
 }
-function requireTaskId(value) {
+function requireTaskId$1(value) {
 	if (typeof value !== "string" || !isTaskId(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
 	return value;
 }
@@ -3494,7 +3509,7 @@ function createArtifactStore(dataDir, deps) {
 	const now = deps.now ?? (() => Date.now());
 	const enqueue = deps.queue ?? createWriteQueue();
 	const ledger = deps.ledger;
-	const artifactsDir = (taskId) => join(dataDir, TASKS_DIR, taskId, ARTIFACTS_DIR);
+	const artifactsDir = (taskId) => join(dataDir, TASKS_DIR$1, taskId, ARTIFACTS_DIR);
 	const artifactPath = (taskId, artifactId) => join(artifactsDir(taskId), `${artifactId}${RECORD_SUFFIX}`);
 	const writeArtifact = (artifact) => atomicWrite(fs, artifactPath(artifact.taskId, artifact.id), `${JSON.stringify(artifact, null, 2)}\n`);
 	const readArtifact = async (taskId, artifactId) => {
@@ -3566,9 +3581,9 @@ function createArtifactStore(dataDir, deps) {
 	});
 	return {
 		async submit(input, guard) {
-			const taskId = requireTaskId(input.taskId);
+			const taskId = requireTaskId$1(input.taskId);
 			const name$1 = requireText(input.name, "name", NAME_MAX$1);
-			const category = requireText(input.category, "category", CATEGORY_MAX);
+			const category = requireText(input.category, "category", CATEGORY_MAX$1);
 			const changeSummary = requireText(input.changeSummary, "changeSummary", SUMMARY_MAX);
 			const contentPath = requireText(input.contentPath, "contentPath", PATH_MAX);
 			const derivedFrom = input.derivedFrom === void 0 ? void 0 : requireText(input.derivedFrom, "derivedFrom", DERIVED_FROM_MAX);
@@ -3599,7 +3614,7 @@ function createArtifactStore(dataDir, deps) {
 					};
 				} else {
 					const seq = maxSeq(artifacts) + 1;
-					if (seq > SEQ_MAX) throw new SocietyError("CONFLICT", `任务 ${taskId} 的产物序号已用尽`);
+					if (seq > SEQ_MAX$1) throw new SocietyError("CONFLICT", `任务 ${taskId} 的产物序号已用尽`);
 					version = {
 						version: 1,
 						changeSummary,
@@ -3632,7 +3647,7 @@ function createArtifactStore(dataDir, deps) {
 			});
 		},
 		async review(input, guard) {
-			const taskId = requireTaskId(input.taskId);
+			const taskId = requireTaskId$1(input.taskId);
 			const artifactId = requireArtifactId(taskId, input.artifactId);
 			const verdict = input.verdict;
 			if (verdict !== "approve" && verdict !== "request_changes") throw new SocietyError("INVALID_INPUT", `verdict 必须是 approve 或 request_changes: ${String(verdict)}`);
@@ -3664,7 +3679,7 @@ function createArtifactStore(dataDir, deps) {
 			});
 		},
 		async finalize(input, guard) {
-			const taskId = requireTaskId(input.taskId);
+			const taskId = requireTaskId$1(input.taskId);
 			const artifactId = requireArtifactId(taskId, input.artifactId);
 			return enqueue(async () => {
 				await ledger.read(taskId);
@@ -3692,7 +3707,7 @@ function createArtifactStore(dataDir, deps) {
 		},
 		read: readArtifact,
 		async list(filter) {
-			const taskId = requireTaskId(filter.taskId);
+			const taskId = requireTaskId$1(filter.taskId);
 			const task = await ledger.read(taskId);
 			const { artifacts, problems, names } = await scan(taskId);
 			for (const id of task.artifacts) if (!names.has(`${id}${RECORD_SUFFIX}`)) problems.push({
@@ -3721,6 +3736,302 @@ function createArtifactStore(dataDir, deps) {
 				attached,
 				missing
 			};
+		}
+	};
+}
+
+//#endregion
+//#region src/society/board-doc.ts
+const BOARD_TITLE = "# 任务看板";
+/** 四个固定栏目，按 BOARD.md 里的顺序。 */
+const BOARD_SECTIONS = [
+	{
+		id: "goal",
+		title: "目标",
+		empty: "（待填写）"
+	},
+	{
+		id: "decisions",
+		title: "决策",
+		empty: "（暂无）"
+	},
+	{
+		id: "assignments",
+		title: "分工表",
+		empty: "（暂无）"
+	},
+	{
+		id: "rules",
+		title: "规则",
+		empty: "（暂无）"
+	}
+];
+const BOARD_SECTION_IDS = BOARD_SECTIONS.map((section) => section.id);
+function definitionOf(id) {
+	const found = BOARD_SECTIONS.find((section) => section.id === id);
+	if (found === void 0) throw new SocietyError("INVALID_INPUT", `未知看板栏目: ${String(id)}`);
+	return found;
+}
+/** 初始模板：四个栏目，内容都是占位。 */
+function initialBoardBlocks() {
+	return BOARD_SECTIONS.map((section) => ({
+		title: section.title,
+		content: section.empty
+	}));
+}
+/** 解析 BOARD.md：按二级标题切块，标题行之前的内容（一级标题等）不保留。 */
+function parseBoardDocument(text) {
+	const blocks = [];
+	let current;
+	for (const raw of text.split("\n")) {
+		const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+		if (line.startsWith("## ")) {
+			current = {
+				title: line.slice(3).trim(),
+				lines: []
+			};
+			blocks.push(current);
+			continue;
+		}
+		current?.lines.push(line);
+	}
+	return blocks.map((block) => ({
+		title: block.title,
+		content: block.lines.join("\n").trim()
+	}));
+}
+function renderBoardDocument(blocks) {
+	const parts = [BOARD_TITLE];
+	for (const block of blocks) {
+		const known = BOARD_SECTIONS.find((section) => section.title === block.title);
+		const content = block.content.trim() === "" ? known?.empty ?? "" : block.content.trim();
+		parts.push(`## ${block.title}`, content);
+	}
+	return `${parts.join("\n\n")}\n`;
+}
+/** 四个固定栏目的当前内容（文件里缺某个栏目时内容为空串）。 */
+function boardSections(blocks) {
+	return BOARD_SECTIONS.map((section) => {
+		const block = blocks.find((candidate) => candidate.title === section.title);
+		return {
+			id: section.id,
+			title: section.title,
+			content: block?.content ?? ""
+		};
+	});
+}
+/** 把某个栏目换成新内容；文件里没有这个栏目就追加到末尾。内容相同返回 changed=false。 */
+function replaceBoardSection(blocks, id, content) {
+	const definition = definitionOf(id);
+	const next = content.trim();
+	const index = blocks.findIndex((block) => block.title === definition.title);
+	if (index < 0) return {
+		blocks: [...blocks, {
+			title: definition.title,
+			content: next
+		}],
+		changed: true
+	};
+	if (blocks[index].content === next) return {
+		blocks,
+		changed: false
+	};
+	return {
+		blocks: blocks.map((block, position) => position === index ? {
+			title: definition.title,
+			content: next
+		} : block),
+		changed: true
+	};
+}
+const POST_FENCE_START = "<!-- dsh-agent-society:post -->";
+const POST_FENCE_END = "<!-- /dsh-agent-society:post -->";
+function corrupt(fileBase, reason) {
+	return new SocietyError("CORRUPT_RECORD", `帖子文件 ${fileBase}.md 无效：${reason}`);
+}
+/** 序列化帖子文件内容。 */
+function serializePostDocument(post) {
+	return `${POST_FENCE_START}\n${JSON.stringify({
+		seq: post.seq,
+		category: post.category,
+		title: post.title,
+		authorAgentId: post.authorAgentId,
+		...post.authorRoleId === void 0 ? {} : { authorRoleId: post.authorRoleId },
+		createdAt: post.createdAt
+	})}\n${POST_FENCE_END}\n${post.body.replace(/\n+$/, "")}\n`;
+}
+/** 解析帖子文件内容；格式不对抛 CORRUPT_RECORD。fileSeq 是文件名里的序号，必须与围栏里的一致。 */
+function parsePostDocument(fileSeq, text) {
+	const fileBase = String(fileSeq);
+	const lines = text.split("\n").map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
+	if (lines[0] !== POST_FENCE_START) throw corrupt(fileBase, "文件必须以帖子围栏开头");
+	const end = lines.findIndex((line, index) => index > 0 && line === POST_FENCE_END);
+	if (end < 0) throw corrupt(fileBase, "帖子围栏缺结束标记");
+	let parsed;
+	try {
+		parsed = JSON.parse(lines.slice(1, end).join("\n"));
+	} catch (error) {
+		throw corrupt(fileBase, `帖子围栏不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+	}
+	const record = parsed;
+	if (record === null || typeof record !== "object" || Array.isArray(record)) throw corrupt(fileBase, "帖子围栏必须是对象");
+	const isText = (value) => typeof value === "string" && value.trim() !== "";
+	if (record.seq !== fileSeq) throw corrupt(fileBase, `帖子围栏 seq（${String(record.seq)}）与文件名不一致`);
+	if (!isText(record.category)) throw corrupt(fileBase, "帖子围栏缺 category");
+	if (!isText(record.title)) throw corrupt(fileBase, "帖子围栏缺 title");
+	if (!isText(record.authorAgentId)) throw corrupt(fileBase, "帖子围栏缺 authorAgentId");
+	if (record.authorRoleId !== void 0 && !isText(record.authorRoleId)) throw corrupt(fileBase, "帖子围栏 authorRoleId 不是字符串");
+	if (typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) throw corrupt(fileBase, "帖子围栏 createdAt 不是数字");
+	const post = {
+		seq: fileSeq,
+		category: record.category,
+		title: record.title,
+		body: lines.slice(end + 1).join("\n").replace(/\n+$/, ""),
+		authorAgentId: record.authorAgentId,
+		createdAt: record.createdAt
+	};
+	if (typeof record.authorRoleId === "string") post.authorRoleId = record.authorRoleId;
+	return post;
+}
+
+//#endregion
+//#region src/society/board-store.ts
+const TASKS_DIR = "tasks";
+const BOARD_DIR = "board";
+const BOARD_FILE = "BOARD.md";
+const POSTS_DIR = "posts";
+const CATEGORY_MAX = 64;
+const TITLE_MAX = 200;
+const BODY_MAX = 1e5;
+const AUTHOR_MAX = 160;
+const ROLE_ID_MAX = 64;
+const SECTION_MAX = 1e5;
+const SEQ_MAX = 999999999;
+const POST_FILE_PATTERN = /^([1-9][0-9]{0,8})\.md$/;
+function requireTaskId(value) {
+	if (typeof value !== "string" || !isTaskId(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
+	return value;
+}
+function requireSection(value) {
+	if (typeof value !== "string" || !BOARD_SECTION_IDS.includes(value)) throw new SocietyError("INVALID_INPUT", `未知看板栏目: ${String(value)}（可选 ${BOARD_SECTION_IDS.join(" / ")}）`);
+	return value;
+}
+function createBoardStore(deps) {
+	const fs = deps.fs ?? nodeFs();
+	const now = deps.now ?? (() => Date.now());
+	const enqueue = deps.queue ?? createWriteQueue();
+	const boardPath = (taskId) => join(deps.dataDir, TASKS_DIR, taskId, BOARD_DIR, BOARD_FILE);
+	const postsDir = (taskId) => join(deps.dataDir, TASKS_DIR, taskId, BOARD_DIR, POSTS_DIR);
+	const postPath = (taskId, seq) => join(postsDir(taskId), `${seq}.md`);
+	const readBoard = async (taskId) => {
+		try {
+			return parseBoardDocument(await fs.readFile(boardPath(taskId)));
+		} catch (error) {
+			if (isEnoent(error)) return initialBoardBlocks();
+			throw new SocietyError("IO_ERROR", `读取失败: ${boardPath(taskId)}`, { cause: error });
+		}
+	};
+	const readPosts = async (taskId) => {
+		let names;
+		try {
+			names = await fs.readdir(postsDir(taskId));
+		} catch (error) {
+			if (isEnoent(error)) return {
+				posts: [],
+				latestSeq: 0,
+				problems: []
+			};
+			throw new SocietyError("IO_ERROR", `读取失败: ${postsDir(taskId)}`, { cause: error });
+		}
+		const posts = [];
+		const problems = [];
+		let latestSeq = 0;
+		for (const name$1 of names) {
+			const match = POST_FILE_PATTERN.exec(name$1);
+			if (match === null) {
+				problems.push({
+					file: name$1,
+					reason: "不是帖子文件名（应为 <序号>.md）"
+				});
+				continue;
+			}
+			const seq = Number(match[1]);
+			latestSeq = Math.max(latestSeq, seq);
+			try {
+				posts.push(parsePostDocument(seq, await fs.readFile(postPath(taskId, seq))));
+			} catch (error) {
+				problems.push({
+					file: name$1,
+					reason: messageOf$1(error)
+				});
+			}
+		}
+		posts.sort((a, b) => a.seq - b.seq);
+		return {
+			posts,
+			latestSeq,
+			problems
+		};
+	};
+	return {
+		async read(taskId, sinceSeq) {
+			const id = requireTaskId(taskId);
+			let since = 0;
+			if (sinceSeq !== void 0) {
+				if (!Number.isInteger(sinceSeq) || sinceSeq < 0) throw new SocietyError("INVALID_INPUT", `sinceSeq 必须是非负整数: ${String(sinceSeq)}`);
+				since = sinceSeq;
+			}
+			const blocks = await readBoard(id);
+			const { posts, latestSeq, problems } = await readPosts(id);
+			return {
+				sections: boardSections(blocks),
+				text: renderBoardDocument(blocks),
+				posts: posts.filter((post) => post.seq > since),
+				latestSeq,
+				problems
+			};
+		},
+		async updateSection(taskId, section, content, guard) {
+			const id = requireTaskId(taskId);
+			const sectionId = requireSection(section);
+			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
+			if (content.length > SECTION_MAX) throw new SocietyError("INVALID_INPUT", `content 超过 ${SECTION_MAX} 个字符`);
+			return enqueue(async () => {
+				const blocks = await readBoard(id);
+				await guard?.();
+				const next = replaceBoardSection(blocks, sectionId, content);
+				if (next.changed) await atomicWrite(fs, boardPath(id), renderBoardDocument(next.blocks));
+				return {
+					sections: boardSections(next.blocks),
+					text: renderBoardDocument(next.blocks),
+					changed: next.changed
+				};
+			});
+		},
+		async post(taskId, input, guard) {
+			const id = requireTaskId(taskId);
+			const category = requireText(input.category, "category", CATEGORY_MAX).replace(/\s+/g, " ");
+			const title = requireText(input.title, "title", TITLE_MAX).replace(/\s+/g, " ");
+			const body = requireText(input.body, "body", BODY_MAX);
+			const authorAgentId = requireText(input.authorAgentId, "authorAgentId", AUTHOR_MAX);
+			const authorRoleId = input.authorRoleId === void 0 ? void 0 : requireText(input.authorRoleId, "authorRoleId", ROLE_ID_MAX);
+			return enqueue(async () => {
+				const { latestSeq } = await readPosts(id);
+				await guard?.();
+				const seq = latestSeq + 1;
+				if (seq > SEQ_MAX) throw new SocietyError("CONFLICT", `任务 ${id} 的帖子序号已用尽`);
+				const post = {
+					seq,
+					category,
+					title,
+					body,
+					authorAgentId,
+					...authorRoleId === void 0 ? {} : { authorRoleId },
+					createdAt: now()
+				};
+				await atomicWrite(fs, postPath(id, seq), serializePostDocument(post));
+				return post;
+			});
 		}
 	};
 }
@@ -3905,14 +4216,36 @@ function createSessionLifecycle(deps) {
 		if (host === void 0 || typeof host.startActivation !== "function" || typeof host.sendMessage !== "function") throw new SocietyError("HOST_UNAVAILABLE", "宿主子代理服务（subagents）不可用");
 		return host;
 	};
+	const requireSessionQuery = () => {
+		const host = deps.sessionQuery?.();
+		if (host === void 0 || typeof host.readSurface !== "function") throw new SocietyError("HOST_UNAVAILABLE", "宿主会话查询服务（sessionQuery）不可用");
+		return host;
+	};
 	return {
 		async startActivation(input) {
 			const label = requireText(input.label, "label", 200);
+			const mode = input.mode ?? "spawn";
+			if (mode !== "spawn" && mode !== "fork") throw new SocietyError("INVALID_INPUT", `未知组队方式: ${String(mode)}`);
+			const ignored = [];
+			let agentPreset = input.agentPreset;
+			let agentOptions = input.agentOptions;
+			if (mode === "fork") {
+				if (agentPreset !== void 0) {
+					ignored.push("agentPreset");
+					agentPreset = void 0;
+				}
+				if (agentOptions !== void 0 && Object.hasOwn(agentOptions, "agentPreset")) {
+					const rest = { ...agentOptions };
+					delete rest.agentPreset;
+					agentOptions = rest;
+					ignored.push("agentOptions.agentPreset");
+				}
+			}
 			const host = requireHost();
 			let receipt;
 			try {
 				receipt = await host.startActivation({
-					provider: "spawn",
+					provider: mode,
 					label,
 					parent: input.parent,
 					prompt: [{
@@ -3921,7 +4254,8 @@ function createSessionLifecycle(deps) {
 					}],
 					childId: input.childId,
 					...input.maxDepth === void 0 ? {} : { maxDepth: input.maxDepth },
-					...input.agentOptions === void 0 ? {} : { agentOptions: input.agentOptions },
+					...agentPreset === void 0 ? {} : { agentPreset },
+					...agentOptions === void 0 ? {} : { agentOptions },
 					signal: input.signal ?? new AbortController().signal,
 					delivery: "parent"
 				});
@@ -3933,7 +4267,10 @@ function createSessionLifecycle(deps) {
 			receipt.result?.catch((error) => {
 				console.warn(`[dsh-agent-society] 成员会话 ${input.childId} 结束时报错: ${messageOf$1(error)}`);
 			});
-			return { childId: input.childId };
+			return {
+				childId: input.childId,
+				...ignored.length > 0 ? { ignored } : {}
+			};
 		},
 		async sendMessage(input) {
 			const host = requireHost();
@@ -3947,6 +4284,28 @@ function createSessionLifecycle(deps) {
 				throw new SocietyError("HOST_ERROR", `向成员 ${input.childId} 投消息失败：${messageOf$1(error)}`, { cause: error });
 			}
 			return { messageId: typeof messageId === "string" ? messageId : String(messageId) };
+		},
+		async readSurface(input) {
+			const host = requireSessionQuery();
+			let raw;
+			try {
+				raw = await host.readSurface(input.sessionId);
+			} catch (error) {
+				throw new SocietyError("HOST_ERROR", `读取会话 ${input.sessionId} 的上下文失败：${messageOf$1(error)}`, { cause: error });
+			}
+			const events = raw?.events;
+			if (!Array.isArray(events)) throw new SocietyError("HOST_ERROR", `宿主返回的会话表面缺 events 数组（会话 ${input.sessionId}）`);
+			const surface = [];
+			for (const item of events) {
+				const event = item;
+				if (event === null || typeof event !== "object" || typeof event.seq !== "number" || typeof event.type !== "string") throw new SocietyError("HOST_ERROR", `宿主返回的会话表面事件格式不对（会话 ${input.sessionId}）`);
+				surface.push({
+					seq: event.seq,
+					type: event.type,
+					data: event.data
+				});
+			}
+			return { events: surface };
 		}
 	};
 }
@@ -3961,6 +4320,10 @@ function isSubagentsFace(value) {
 	const face = value;
 	return face !== null && face !== void 0 && typeof face.startActivation === "function" && typeof face.sendMessage === "function";
 }
+function isSessionQueryFace(value) {
+	const face = value;
+	return face !== null && face !== void 0 && typeof face.readSurface === "function";
+}
 function messageOf(error) {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -3972,26 +4335,44 @@ function apply(ctx, rawConfig) {
 	const roles = createRoleStore(dataDir, { queue: identityQueue });
 	const agents = createAgentRegistry(dataDir, { queue: identityQueue });
 	const artifacts = createArtifactStore(dataDir, { ledger: tasks });
+	const board = createBoardStore({ dataDir });
 	let subagentsFace;
+	let sessionQueryFace;
 	const service = {
 		dataDir,
 		tasks,
 		roles,
 		agents,
 		artifacts,
-		lifecycle: createSessionLifecycle({ subagents: () => {
-			if (subagentsFace !== void 0) return subagentsFace;
-			let live;
-			try {
-				live = ctx.get?.("subagents");
-			} catch {
-				live = void 0;
+		board,
+		lifecycle: createSessionLifecycle({
+			subagents: () => {
+				if (subagentsFace !== void 0) return subagentsFace;
+				let live;
+				try {
+					live = ctx.get?.("subagents");
+				} catch {
+					live = void 0;
+				}
+				if (isSubagentsFace(live)) {
+					subagentsFace = live;
+					return live;
+				}
+			},
+			sessionQuery: () => {
+				if (sessionQueryFace !== void 0) return sessionQueryFace;
+				let live;
+				try {
+					live = ctx.get?.("sessionQuery");
+				} catch {
+					live = void 0;
+				}
+				if (isSessionQueryFace(live)) {
+					sessionQueryFace = live;
+					return live;
+				}
 			}
-			if (isSubagentsFace(live)) {
-				subagentsFace = live;
-				return live;
-			}
-		} })
+		})
 	};
 	artifacts.reconcile().then(({ attached, missing }) => {
 		if (attached.length === 0 && missing.length === 0) return;
@@ -4022,6 +4403,14 @@ function apply(ctx, rawConfig) {
 			if (subagentsFace === injected) subagentsFace = void 0;
 		});
 	}));
+	track(ctx.inject?.(["sessionQuery"], (child) => {
+		const sessionQuery = child.sessionQuery;
+		if (isSessionQueryFace(sessionQuery)) sessionQueryFace = sessionQuery;
+		const injected = sessionQuery;
+		child.effect?.(() => () => {
+			if (sessionQueryFace === injected) sessionQueryFace = void 0;
+		});
+	}));
 	return () => {
 		for (const fiber of fibers) try {
 			const result = fiber.dispose?.();
@@ -4035,6 +4424,7 @@ function apply(ctx, rawConfig) {
 			console.warn(`[dsh-agent-society] 撤销根服务失败: ${messageOf(error)}`);
 		}
 		subagentsFace = void 0;
+		sessionQueryFace = void 0;
 	};
 }
 

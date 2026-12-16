@@ -18,7 +18,7 @@ function shardOf(h: Harness, taskId: string): {
 }
 
 describe('工具清单', () => {
-  it('恰好十二条，全部带 society_ 前缀（与宿主原生工具不重名）', () => {
+  it('恰好十七条，全部带 society_ 前缀（与宿主原生工具不重名）', () => {
     const h = createHarness()
     expect(h.tools.map((tool) => tool.name)).toEqual([
       'society_create_task',
@@ -28,7 +28,12 @@ describe('工具清单', () => {
       'society_list_roles',
       'society_create_agent',
       'society_send_message',
+      'society_message_member',
       'society_list_agents',
+      'society_board_read',
+      'society_board_post',
+      'society_board_update',
+      'society_update_task_context',
       'society_submit_artifact',
       'society_review_artifact',
       'society_finalize_artifact',

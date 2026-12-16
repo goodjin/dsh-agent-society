@@ -148,3 +148,59 @@ describe('AgentRegistry', () => {
     await expect(agents.listByTask('../x')).rejects.toMatchObject({ code: 'INVALID_INPUT' })
   })
 })
+
+
+describe('AgentRegistry · M2.5 树归属与 clone 来源', () => {
+  it('reserve：parentChildId / sourceAgentId 原样落盘；不给则不出现', async () => {
+    const fs = new MemoryFs()
+    const agents = registry(fs)
+    const binding = await agents.reserve({
+      taskId: 'task-1',
+      roleId: 'coder',
+      parentChildId: 'parent-session',
+      sourceAgentId: 't1-coder-1',
+    })
+
+    expect(binding.parentChildId).toBe('parent-session')
+    expect(binding.sourceAgentId).toBe('t1-coder-1')
+    expect(agentsOf(fs, INDEX)[binding.childId]).toEqual(binding)
+    expect(agentsOf(fs, SHARD)[binding.childId]).toEqual(binding)
+    expect(await agents.get(binding.childId)).toEqual(binding)
+
+    const plain = await agents.reserve({ taskId: 'task-1', roleId: 'reviewer' })
+    expect('parentChildId' in plain).toBe(false)
+    expect('sourceAgentId' in plain).toBe(false)
+    expect(await agents.get(plain.childId)).toEqual(plain)
+  })
+
+  it('读 M2 的老记录（没有新字段）：照常读出，不多出键', async () => {
+    const fs = new MemoryFs()
+    const legacy = { childId: 't1-coder-1', taskId: 'task-1', roleId: 'coder', phase: 'active', seq: 1, createdAt: 1 }
+    fs.files.set(INDEX, JSON.stringify({ agents: { [legacy.childId]: legacy } }))
+    fs.files.set(SHARD, JSON.stringify({ sequences: { coder: 1 }, agents: { [legacy.childId]: legacy } }))
+
+    expect(await registry(fs).get(legacy.childId)).toEqual(legacy)
+    expect(await registry(fs).listByTask('task-1')).toEqual([legacy])
+  })
+
+  it('新字段出现了但不是非空字符串：CORRUPT_RECORD', async () => {
+    for (const bad of [{ parentChildId: 42 }, { sourceAgentId: '' }, { parentChildId: null }]) {
+      const fs = new MemoryFs()
+      const row = { childId: 't1-coder-1', taskId: 'task-1', roleId: 'coder', phase: 'active', seq: 1, createdAt: 1, ...bad }
+      fs.files.set(INDEX, JSON.stringify({ agents: { [row.childId]: row } }))
+      await expect(registry(fs).get(row.childId)).rejects.toMatchObject({ code: 'CORRUPT_RECORD' })
+    }
+  })
+
+  it('reserve：parentChildId / sourceAgentId 为空串或超长 → INVALID_INPUT，不落盘', async () => {
+    const fs = new MemoryFs()
+    const agents = registry(fs)
+    await expect(agents.reserve({ taskId: 'task-1', roleId: 'coder', parentChildId: '' })).rejects.toMatchObject({
+      code: 'INVALID_INPUT',
+    })
+    await expect(
+      agents.reserve({ taskId: 'task-1', roleId: 'coder', sourceAgentId: 'x'.repeat(161) }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(fs.files.has(INDEX)).toBe(false)
+  })
+})

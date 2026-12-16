@@ -42,9 +42,13 @@ export function formatChildId(taskId: string, roleId: string, seq: number): stri
 
 const ROLE_ID_PATTERN = /^[\p{L}\p{N}_-]{1,64}$/u
 const CHILD_ID_PATTERN = /^[\p{L}\p{N}_-]{1,160}$/u
+const SESSION_ID_MAX = 160
 
 function parseBinding(path: string, value: unknown): AgentBinding {
   const row = value as Partial<AgentBinding> | null
+  // 新增的两个字段可选（M2.5 之前的记录没有）；出现了就必须是字符串。
+  const optionalString = (field: 'parentChildId' | 'sourceAgentId'): boolean =>
+    row?.[field] === undefined || (typeof row[field] === 'string' && row[field] !== '')
   const ok =
     row !== null &&
     typeof row === 'object' &&
@@ -57,9 +61,11 @@ function parseBinding(path: string, value: unknown): AgentBinding {
     Number.isInteger(row.seq) &&
     row.seq >= 1 &&
     typeof row.createdAt === 'number' &&
-    Number.isFinite(row.createdAt)
+    Number.isFinite(row.createdAt) &&
+    optionalString('parentChildId') &&
+    optionalString('sourceAgentId')
   if (!ok) throw new SocietyError('CORRUPT_RECORD', `成员绑定字段不完整或类型不对: ${path}`)
-  return {
+  const binding: AgentBinding = {
     childId: row.childId as string,
     taskId: row.taskId as string,
     roleId: row.roleId as string,
@@ -67,6 +73,9 @@ function parseBinding(path: string, value: unknown): AgentBinding {
     seq: row.seq as number,
     createdAt: row.createdAt as number,
   }
+  if (typeof row.parentChildId === 'string') binding.parentChildId = row.parentChildId
+  if (typeof row.sourceAgentId === 'string') binding.sourceAgentId = row.sourceAgentId
+  return binding
 }
 
 function parseAgents(path: string, value: unknown): Record<string, AgentBinding> {
@@ -145,6 +154,16 @@ export function createAgentRegistry(dataDir: string, deps: RegistryDeps = {}): A
         throw new SocietyError('INVALID_INPUT', `非法角色 ID: ${String(input.roleId)}`)
       }
       const { taskId, roleId } = input
+      // 会话 ID 只当值存（root 会话 ID 的字符集不由我们规定），限长即可。
+      const optionalSessionId = (value: string | undefined, field: string): string | undefined => {
+        if (value === undefined) return undefined
+        if (typeof value !== 'string' || value === '' || value.length > SESSION_ID_MAX) {
+          throw new SocietyError('INVALID_INPUT', `${field} 必须是不超过 ${SESSION_ID_MAX} 个字符的非空字符串`)
+        }
+        return value
+      }
+      const parentChildId = optionalSessionId(input.parentChildId, 'parentChildId')
+      const sourceAgentId = optionalSessionId(input.sourceAgentId, 'sourceAgentId')
       return enqueue(async () => {
         // 守卫最先跑：前置条件已不成立（如角色刚被删）就什么都不写，序号也不消耗。
         await guard?.()
@@ -158,6 +177,8 @@ export function createAgentRegistry(dataDir: string, deps: RegistryDeps = {}): A
           childId = formatChildId(taskId, roleId, seq)
         }
         const binding: AgentBinding = { childId, taskId, roleId, phase: 'reserved', seq, createdAt: now() }
+        if (parentChildId !== undefined) binding.parentChildId = parentChildId
+        if (sourceAgentId !== undefined) binding.sourceAgentId = sourceAgentId
         shard.sequences[roleId] = seq
         shard.agents[childId] = binding
         index.agents[childId] = binding

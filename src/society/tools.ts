@@ -1,7 +1,9 @@
 /**
- * 面向模型的十二个工具：任务（society_create_task / society_close_task）、角色
+ * 面向模型的十七个工具：任务（society_create_task / society_close_task）、角色
  * （society_create_role / society_delete_role / society_list_roles）、成员
- * （society_create_agent / society_send_message / society_list_agents）、产物
+ * （society_create_agent / society_send_message / society_message_member / society_list_agents）、
+ * 看板（society_board_read / society_board_post / society_board_update）、
+ * 上下文模板（society_update_task_context）、产物
  * （society_submit_artifact / society_review_artifact / society_finalize_artifact / society_list_artifacts）。
  *
  * 【工具名一律带 society_ 前缀】宿主原生自带 send_message、list_agents，插件同名注册会被宿主
@@ -14,20 +16,27 @@
  * create_agent 是四条铁律的汇合点，顺序不能调换：
  *   ① 预分配 childId（序号只增不退）→ ② 两处落盘绑定 → 启动会话 → 标记 active；
  *   启动失败 → ④ 只撤销本次预留行。
+ * 三种组队方式共用这条顺序：spawn / fork 走同一个启动请求（provider 不同），
+ * clone 在 ① 之前先读源成员的会话表面（读失败则不产生预留行）。
  *
- * 产物三条写工具（submit / review / finalize）的身份与权限都在守卫里判：
- * 守卫由 ArtifactStore 在写队列内、读完记录之后、写盘之前调用，
+ * 产物三条写工具（submit / review / finalize）、看板两条写工具与上下文模板的身份与权限都在守卫里判：
+ * 守卫由各自的存储在写队列内、读完记录之后、写盘之前调用，
  * 成员数、任务状态都以守卫执行那一刻的记录为准。
  */
 
 import { projectArtifact } from './artifact-store.ts'
+import { BOARD_SECTION_IDS } from './board-doc.ts'
+import { buildCarriedContext } from './clone-context.ts'
 import { messageOf, requireText } from './fs.ts'
 import { composeActivationPrompt, composeFollowUp, renderIndividualContext } from './prompt.ts'
 import type { SessionLifecycle } from './session-lifecycle.ts'
 import {
   SocietyError,
+  type AgentBinding,
   type AgentRegistry,
   type ArtifactStore,
+  type BoardSectionId,
+  type BoardStore,
   type RoleStore,
   type SocietyTask,
   type TaskLedger,
@@ -57,6 +66,7 @@ export interface SocietyToolDeps {
   agents: AgentRegistry
   lifecycle: SessionLifecycle
   artifacts: ArtifactStore
+  board: BoardStore
 }
 
 /* ───────────────────────── 边界守卫 ───────────────────────── */
@@ -136,6 +146,38 @@ const BINDING_OUTPUT = objectSchema({
   phase: { type: 'string', enum: ['reserved', 'active'] },
   seq: { type: 'number', description: '该任务该角色的序号' },
   createdAt: { type: 'number', description: '创建时间（毫秒时间戳）' },
+})
+
+const PROBLEMS_OUTPUT = {
+  type: 'array',
+  items: objectSchema({ file: STRING('文件名'), reason: STRING('读不出来的原因') }),
+}
+
+const CARRIED_OUTPUT = objectSchema({
+  sourceAgentId: STRING('源成员会话 ID'),
+  completeTurns: { type: 'number', description: '源会话里的完整回合总数' },
+  carriedTurnSeqs: { type: 'array', items: { type: 'number' }, description: '带进新成员的回合序号（升序）' },
+  openingIncluded: { type: 'boolean', description: '是否单独带了开头目标段' },
+  droppedTurns: { type: 'number', description: '因超出条数或预算没带的完整回合数' },
+  characters: { type: 'number', description: '带入文本的字符数' },
+  truncated: { type: 'boolean', description: '是否有单条消息被截断' },
+  note: STRING('这不是等价克隆的说明'),
+})
+
+const BOARD_SECTION_OUTPUT = objectSchema({
+  id: { type: 'string', enum: [...BOARD_SECTION_IDS], description: '栏目 ID' },
+  title: STRING('栏目标题'),
+  content: STRING('栏目内容（文件里还没有这个栏目时为空串）'),
+})
+
+const BOARD_POST_OUTPUT = objectSchema({
+  seq: { type: 'number', description: '帖子序号（只增）' },
+  category: STRING('分类'),
+  title: STRING('标题'),
+  body: STRING('正文'),
+  authorAgentId: STRING('作者会话 ID'),
+  authorRoleId: STRING('作者角色 ID（root 发帖时没有）'),
+  createdAt: { type: 'number', description: '发帖时刻（毫秒时间戳）' },
 })
 
 /* ───────────────────────── 工具 ───────────────────────── */
@@ -252,12 +294,14 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   const createAgent: ToolDefinition = {
     name: 'society_create_agent',
     description:
-      '给任务创建一个成员会话（spawn 模式）：预分配 childId、先落盘绑定、再启动会话。briefing 是给这个成员的一次性交办，可省略。返回 childId。',
+      '给任务创建一个成员会话：预分配 childId、先落盘绑定、再启动会话。mode 选组队方式：spawn（默认，全新会话，只知道本任务的公共上下文和 briefing 里的交办）；fork（继承你当前会话的上下文、沿用你的预设，不能另选预设，关键背景请写进 briefing）；clone（带上 sourceAgentId 指定的同任务成员最近的对话摘录，不是等价克隆）。briefing 是给这个成员的一次性交办，可省略。返回 childId。',
     parameters: objectSchema(
       {
         taskId: STRING('任务 ID'),
         roleId: STRING('角色 ID（用 society_list_roles 查）'),
         briefing: STRING('给这个成员的一次性交办（可选）'),
+        mode: { type: 'string', enum: ['spawn', 'fork', 'clone'], description: '组队方式，默认 spawn' },
+        sourceAgentId: STRING('clone 模式的源成员会话 ID（仅 clone 必填）'),
       },
       ['taskId', 'roleId'],
     ),
@@ -266,6 +310,10 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       properties: {
         ...(BINDING_OUTPUT.properties as Record<string, unknown>),
         contextVersion: { type: 'number', description: '启动 prompt 用的公共上下文版本' },
+        mode: { type: 'string', enum: ['spawn', 'fork', 'clone'], description: '实际用的组队方式' },
+        carriedContext: CARRIED_OUTPUT,
+        note: STRING('fork 模式的说明'),
+        ignored: { type: 'array', items: STRING('被忽略的 preset 参数'), description: 'fork 模式下被忽略的 preset 参数' },
         phaseError: STRING('成员已启动但阶段更新失败时的说明'),
       },
     }),
@@ -274,29 +322,67 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const taskId = requireText(input.taskId, 'taskId', 64)
       const roleId = requireText(input.roleId, 'roleId', 128)
       const briefing = optionalText(input.briefing, 'briefing', 20_000)
+      const mode = input.mode ?? 'spawn'
+      if (mode !== 'spawn' && mode !== 'fork' && mode !== 'clone') {
+        throw new SocietyError('INVALID_INPUT', `mode 必须是 spawn、fork 或 clone: ${String(mode)}`)
+      }
+      const sourceAgentId = optionalText(input.sourceAgentId, 'sourceAgentId', 160)
+      if (mode !== 'clone' && sourceAgentId !== undefined) {
+        throw new SocietyError('INVALID_INPUT', 'sourceAgentId 只在 mode=clone 时可用')
+      }
       // 调用方先确认，避免为必然失败的启动留下预留行。
       const parent = callerOf(exec)
+      const callerId = callerIdOf(exec)
       const signal = signalOf(exec)
 
       const task = await deps.tasks.read(taskId)
       if (task.status !== 'open') throw new SocietyError('CONFLICT', `任务已关闭，不能创建成员: ${task.id}`)
       const role = await deps.roles.read(roleId)
 
+      // clone：先读源成员的会话表面并选段。放在预留之前——读失败就不产生预留行。
+      let carried: ReturnType<typeof buildCarriedContext> | undefined
+      if (mode === 'clone') {
+        if (sourceAgentId === undefined) throw new SocietyError('INVALID_INPUT', 'mode=clone 必须给出 sourceAgentId')
+        const source = await deps.agents.get(sourceAgentId)
+        if (source === undefined) throw new SocietyError('NOT_FOUND', `源成员不存在: ${sourceAgentId}`)
+        if (source.taskId !== task.id) {
+          throw new SocietyError('FORBIDDEN', `源成员 ${sourceAgentId} 不属于任务 ${task.id}，不能 clone`)
+        }
+        const { events } = await deps.lifecycle.readSurface({ sessionId: source.childId })
+        carried = buildCarriedContext(source.childId, events)
+        if (carried.text === '') {
+          throw new SocietyError(
+            'CONFLICT',
+            `源成员 ${source.childId} 还没有完整回合（没结束过一轮对话），现在 clone 不到内容；等它回完一轮再试`,
+          )
+        }
+      }
+
       // ① + ②：预分配 childId，两处落盘成功才往下走。
       // 上面那次读角色不入队：读完之后角色可能已被删。在预留的写队列里（与删角色共用）复查一次，
       // 角色不在就拒绝，不留下指向已删角色的绑定。roles.read 是不入队的纯读，不会自锁。
-      const binding = await deps.agents.reserve({ taskId: task.id, roleId: role.id }, async () => {
-        await deps.roles.read(role.id)
-      })
+      // parentChildId 记下是谁组的队（会话树归属），message_member 的同树校验靠它。
+      const binding = await deps.agents.reserve(
+        {
+          taskId: task.id,
+          roleId: role.id,
+          parentChildId: callerId,
+          ...(sourceAgentId === undefined ? {} : { sourceAgentId }),
+        },
+        async () => {
+          await deps.roles.read(role.id)
+        },
+      )
       try {
         const shared = await deps.tasks.sharedContext(task.id)
-        const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing))
+        const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing, carried?.text))
         // label 必须是字符串（宿主写子会话档案时要求），格式照 dsh-router 的惯例。
         const started = await deps.lifecycle.startActivation({
           parent,
           prompt,
           childId: binding.childId,
           label: `${role.name}·${task.id}`,
+          mode: mode === 'fork' ? 'fork' : 'spawn',
           signal,
         })
 
@@ -317,6 +403,12 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
           phase,
           seq: binding.seq,
           contextVersion: shared.contextVersion,
+          mode,
+          ...(carried === undefined ? {} : { carriedContext: carried.summary }),
+          ...(mode === 'fork'
+            ? { note: 'fork 继承的是调用会话的上下文（截到调用会话最后一个完整回合），沿用调用会话的预设，不能另选预设；关键背景请写进 briefing。' }
+            : {}),
+          ...(started.ignored === undefined ? {} : { ignored: started.ignored }),
           ...(phaseError === undefined ? {} : { phaseError }),
         }
       } catch (error) {
@@ -362,6 +454,95 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     },
   }
 
+  const DELIVERED_NOTE =
+    'messageId 只表示消息已投进对方收件箱，不代表对方已读或已处理；对方可能正在忙，要紧的事请在看板上留帖。'
+
+  /**
+   * 成员所属会话树的根：沿 parentChildId 往上走，父不是本任务成员时那个父就是树根（root 会话）。
+   * 老记录没有 parentChildId、链断了或成环时返回 undefined（不可知，同树校验跳过）。
+   */
+  function treeRootOf(binding: AgentBinding, byId: Map<string, AgentBinding>): string | undefined {
+    let current = binding
+    const seen = new Set<string>()
+    for (;;) {
+      const parentId = current.parentChildId
+      if (parentId === undefined || seen.has(current.childId)) return undefined
+      seen.add(current.childId)
+      const parent = byId.get(parentId)
+      if (parent === undefined) return parentId
+      current = parent
+    }
+  }
+
+  const messageMember: ToolDefinition = {
+    name: 'society_message_member',
+    description:
+      '给同一任务里的另一位成员同步直发一条消息（成员之间点对点），消息开头自动注明发送者。返回的 messageId 只表示消息已投进对方收件箱，不代表对方已读或已处理；需要留痕、让全任务都看得到的内容请用 society_board_post。root 给成员发消息请用 society_send_message。',
+    parameters: objectSchema(
+      {
+        targetAgentId: STRING('收件成员会话 ID（society_list_agents 里的 childId）'),
+        content: STRING('消息内容'),
+      },
+      ['targetAgentId', 'content'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        targetAgentId: STRING('收件成员会话 ID'),
+        messageId: STRING('宿主返回的消息 ID'),
+        from: objectSchema({ agentId: STRING('发送成员会话 ID'), roleId: STRING('发送成员角色 ID') }),
+        note: STRING('入箱语义说明'),
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_message_member 参数')
+      const targetAgentId = requireText(input.targetAgentId, 'targetAgentId', 160)
+      const content = requireText(input.content, 'content', 100_000)
+      const sender = callerOf(exec)
+      // 发送者从调用会话反查：模型传什么都不改变它。
+      const from = await deps.agents.get(callerIdOf(exec))
+      if (from === undefined) {
+        throw new SocietyError('FORBIDDEN', '只有任务成员可以给成员发消息（root 给成员发消息请用 society_send_message）')
+      }
+
+      const target = await deps.agents.get(targetAgentId)
+      if (target === undefined) throw new SocietyError('NOT_FOUND', `成员不存在: ${targetAgentId}`)
+      if (target.taskId !== from.taskId) {
+        throw new SocietyError(
+          'FORBIDDEN',
+          `成员 ${targetAgentId} 属于任务 ${target.taskId}，不在你所属的任务 ${from.taskId} 里；跨任务请走各自任务的看板`,
+        )
+      }
+      if (target.childId === from.childId) throw new SocietyError('INVALID_INPUT', '不能给自己发消息')
+      const task = await deps.tasks.read(target.taskId)
+      if (task.status !== 'open') throw new SocietyError('CONFLICT', `任务已关闭，不能给成员发消息: ${task.id}`)
+
+      // 同树校验：两边都能追到树根且树根不同，说明分属两组，直发会越界；任一边追不到（老记录）就跳过，
+      // 宿主自己的同树校验仍然兜底。
+      const byId = new Map((await deps.agents.listByTask(task.id)).map((binding) => [binding.childId, binding]))
+      const fromRoot = treeRootOf(from, byId)
+      const targetRoot = treeRootOf(target, byId)
+      if (fromRoot !== undefined && targetRoot !== undefined && fromRoot !== targetRoot) {
+        throw new SocietyError(
+          'FORBIDDEN',
+          `你与成员 ${targetAgentId} 不在同一棵会话树下（分属不同的组），不能直发；请改用看板 society_board_post`,
+        )
+      }
+
+      const { messageId } = await deps.lifecycle.sendMessage({
+        sender,
+        childId: target.childId,
+        content: `【来自 ${from.childId}（${from.roleId}）】\n${content}`,
+        signal: signalOf(exec),
+      })
+      return {
+        targetAgentId: target.childId,
+        messageId,
+        from: { agentId: from.childId, roleId: from.roleId },
+        note: DELIVERED_NOTE,
+      }
+    },
+  }
+
   const listAgents: ToolDefinition = {
     name: 'society_list_agents',
     description: '列出任务下的成员（childId、角色、阶段、序号）。',
@@ -390,10 +571,6 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   /* ───────────────────────── 产物（M2） ───────────────────────── */
 
   const STATUS_ENUM = { type: 'string', enum: ['draft', 'approved', 'final'] }
-  const PROBLEMS_OUTPUT = {
-    type: 'array',
-    items: objectSchema({ file: STRING('文件名'), reason: STRING('读不出来的原因') }),
-  }
   const ARTIFACT_VERSION_OUTPUT = objectSchema({
     version: { type: 'number', description: '版本号' },
     status: STATUS_ENUM,
@@ -423,34 +600,38 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     versions: { type: 'array', items: ARTIFACT_VERSION_OUTPUT },
   })
 
-  interface ArtifactCaller {
+  interface TaskCaller {
     task: SocietyTask
     /** 调用方是不是创建该任务的会话（root）。 */
     isRoot: boolean
     /** 调用方是不是该任务的成员。 */
     isMember: boolean
+    /** 调用方在该任务里的成员绑定（是成员时）。 */
+    member?: AgentBinding
     /** 该任务的成员数（含尚未启动的预留行）：≥2 算多人任务。 */
     memberCount: number
   }
 
   /**
    * 以此刻的记录判定调用方在任务里的身份。只调不入队的读方法，
-   * 所以能安全地在产物写队列的守卫里调用（守卫里调排队方法会自锁）。
+   * 所以能安全地在各存储写队列的守卫里调用（守卫里调排队方法会自锁）。
    */
-  async function artifactCaller(deps: SocietyToolDeps, callerId: string, taskId: string): Promise<ArtifactCaller> {
+  async function callerInTask(deps: SocietyToolDeps, callerId: string, taskId: string): Promise<TaskCaller> {
     const task = await deps.tasks.read(taskId)
     const bindings = await deps.agents.listByTask(task.id)
+    const member = bindings.find((binding) => binding.childId === callerId)
     return {
       task,
       isRoot: task.rootSessionId !== undefined && task.rootSessionId === callerId,
-      isMember: bindings.some((binding) => binding.childId === callerId),
+      isMember: member !== undefined,
+      ...(member === undefined ? {} : { member }),
       memberCount: bindings.length,
     }
   }
 
-  function requireOpenTask(task: SocietyTask): void {
+  function requireOpenTask(task: SocietyTask, action = '再改动产物'): void {
     if (task.status !== 'open') {
-      throw new SocietyError('CONFLICT', `任务已关闭，不能再改动产物: ${task.id}`)
+      throw new SocietyError('CONFLICT', `任务已关闭，不能${action}: ${task.id}`)
     }
   }
 
@@ -497,7 +678,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
           agentId: callerId,
         },
         async () => {
-          const caller = await artifactCaller(deps, callerId, taskId)
+          const caller = await callerInTask(deps, callerId, taskId)
           requireOpenTask(caller.task)
           if (!caller.isMember) {
             throw new SocietyError(
@@ -557,7 +738,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const { artifact, version } = await deps.artifacts.review(
         { taskId, artifactId, verdict, comment, reviewerId: callerId },
         async (_artifact, target) => {
-          const caller = await artifactCaller(deps, callerId, taskId)
+          const caller = await callerInTask(deps, callerId, taskId)
           requireOpenTask(caller.task)
           if (!caller.isMember && !caller.isRoot) {
             throw new SocietyError('FORBIDDEN', `只有任务 ${taskId} 的成员或创建它的会话可以评审产物`)
@@ -606,7 +787,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const artifactId = requireText(input.artifactId, 'artifactId', 81)
       const callerId = callerIdOf(exec)
       const { artifact, version, alreadyFinal } = await deps.artifacts.finalize({ taskId, artifactId }, async () => {
-        const caller = await artifactCaller(deps, callerId, taskId)
+        const caller = await callerInTask(deps, callerId, taskId)
         requireOpenTask(caller.task)
         if (!caller.isRoot) {
           throw new SocietyError('FORBIDDEN', `只有创建任务 ${taskId} 的会话（root）可以定稿产物`)
@@ -654,6 +835,176 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     },
   }
 
+  /* ───────────────────────── 看板与上下文模板（M2.5） ───────────────────────── */
+
+  const SECTION_ENUM = { type: 'string', enum: [...BOARD_SECTION_IDS], description: '栏目：goal 目标 / decisions 决策 / assignments 分工表 / rules 规则' }
+
+  const boardRead: ToolDefinition = {
+    name: 'society_board_read',
+    description:
+      '读任务看板：BOARD.md 的四个栏目（目标 / 决策 / 分工表 / 规则）与全部帖子。sinceSeq 只返回序号大于它的帖子（增量读）。任务成员与创建该任务的会话可调用；任务关闭后仍可读。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        sinceSeq: { type: 'number', description: '只返回序号大于它的帖子（可选）' },
+      },
+      ['taskId'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        taskId: STRING('任务 ID'),
+        sections: { type: 'array', items: BOARD_SECTION_OUTPUT },
+        text: STRING('BOARD.md 的完整文本'),
+        posts: { type: 'array', items: BOARD_POST_OUTPUT },
+        latestSeq: { type: 'number', description: '当前最大帖子序号（没有帖子时为 0）' },
+        problems: PROBLEMS_OUTPUT,
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_board_read 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const sinceSeq = input.sinceSeq
+      if (sinceSeq !== undefined && (typeof sinceSeq !== 'number' || !Number.isInteger(sinceSeq) || sinceSeq < 0)) {
+        throw new SocietyError('INVALID_INPUT', `sinceSeq 必须是非负整数: ${String(sinceSeq)}`)
+      }
+      const caller = await callerInTask(deps, callerIdOf(exec), taskId)
+      if (!caller.isRoot && !caller.isMember) {
+        throw new SocietyError('FORBIDDEN', `只有任务 ${taskId} 的成员或创建它的会话可以查看板`)
+      }
+      return { taskId: caller.task.id, ...(await deps.board.read(caller.task.id, sinceSeq)) }
+    },
+  }
+
+  const boardPost: ToolDefinition = {
+    name: 'society_board_post',
+    description:
+      '在任务看板上发一个帖子：追加式，序号只增，发布后不能修改或删除。适合公告、决策、提问、进展这类需要留痕、让全任务都看得到的内容；点对点的急事用 society_message_member。作者以调用会话为准，不接受参数指定。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        category: STRING('分类（建议：公告 / 决策 / 提问 / 进展）'),
+        title: STRING('标题（单行）'),
+        body: STRING('正文'),
+      },
+      ['taskId', 'category', 'title', 'body'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        taskId: STRING('任务 ID'),
+        ...(BOARD_POST_OUTPUT.properties as Record<string, unknown>),
+        note: STRING('发布说明'),
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_board_post 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const callerId = callerIdOf(exec)
+      // 分类、标题、正文由 BoardStore 统一校验（长度、单行化）。
+      let authorRoleId: string | undefined
+      const post = await deps.board.post(
+        taskId,
+        {
+          category: input.category as string,
+          title: input.title as string,
+          body: input.body as string,
+          authorAgentId: callerId,
+        },
+        async () => {
+          const caller = await callerInTask(deps, callerId, taskId)
+          requireOpenTask(caller.task, '再发帖')
+          if (!caller.isRoot && !caller.isMember) {
+            throw new SocietyError('FORBIDDEN', `只有任务 ${taskId} 的成员或创建它的会话可以在看板上发帖`)
+          }
+          // 角色以发帖那一刻的成员记录为准（root 不是成员，没有角色）。
+          authorRoleId = caller.member?.roleId
+        },
+      )
+      return {
+        taskId,
+        ...post,
+        ...(authorRoleId === undefined ? {} : { authorRoleId }),
+        note: '帖子已发布：序号只增，发布后不可修改或删除。',
+      }
+    },
+  }
+
+  const boardUpdate: ToolDefinition = {
+    name: 'society_board_update',
+    description:
+      '改任务看板 BOARD.md 的一个栏目（goal 目标 / decisions 决策 / assignments 分工表 / rules 规则）。只有创建该任务的会话（root）能调用；content 整体替换该栏目，其它栏目与帖子不变。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        section: SECTION_ENUM,
+        content: STRING('栏目新内容（整体替换；空串表示清空）'),
+      },
+      ['taskId', 'section', 'content'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        taskId: STRING('任务 ID'),
+        section: SECTION_ENUM,
+        changed: { type: 'boolean', description: '内容有变化并已写盘时为 true；与原内容相同为 false' },
+        sections: { type: 'array', items: BOARD_SECTION_OUTPUT },
+        text: STRING('更新后的 BOARD.md 完整文本'),
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_board_update 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      const section = input.section
+      if (typeof section !== 'string' || !(BOARD_SECTION_IDS as readonly string[]).includes(section)) {
+        throw new SocietyError('INVALID_INPUT', `未知看板栏目: ${String(section)}（可选 ${BOARD_SECTION_IDS.join(' / ')}）`)
+      }
+      if (typeof input.content !== 'string') throw new SocietyError('INVALID_INPUT', 'content 必须是字符串')
+      const callerId = callerIdOf(exec)
+      const result = await deps.board.updateSection(taskId, section as BoardSectionId, input.content, async () => {
+        const caller = await callerInTask(deps, callerId, taskId)
+        requireOpenTask(caller.task, '再改看板')
+        if (!caller.isRoot) {
+          throw new SocietyError('FORBIDDEN', `只有创建任务 ${taskId} 的会话（root）可以改看板栏目`)
+        }
+      })
+      return { taskId, section, ...result }
+    },
+  }
+
+  const updateTaskContext: ToolDefinition = {
+    name: 'society_update_task_context',
+    description:
+      '写任务的公共上下文模板：内容会进之后创建的每个成员的启动 prompt（公共段）。只有创建该任务的会话（root）能调用；已经启动的成员不会自动收到新内容。空串表示清空。',
+    parameters: objectSchema(
+      {
+        taskId: STRING('任务 ID'),
+        content: STRING('公共上下文模板内容（空串表示清空）'),
+      },
+      ['taskId', 'content'],
+    ),
+    output: jsonOutput(
+      objectSchema({
+        taskId: STRING('任务 ID'),
+        contextVersion: { type: 'number', description: '改动后的公共上下文版本（内容没变时版本不变）' },
+      }),
+    ),
+    async execute(args, exec) {
+      const input = asObject(args, 'society_update_task_context 参数')
+      const taskId = requireText(input.taskId, 'taskId', 64)
+      if (typeof input.content !== 'string') throw new SocietyError('INVALID_INPUT', 'content 必须是字符串')
+      if (input.content.length > 200_000) throw new SocietyError('INVALID_INPUT', 'content 超过 200000 个字符')
+      const callerId = callerIdOf(exec)
+      // 守卫在台账的写队列里、读到任务之后执行：身份以那一刻的 task.json 为准。
+      const task = await deps.tasks.writeContextTemplate(taskId, input.content, (current) => {
+        if (current.status !== 'open') {
+          throw new SocietyError('CONFLICT', `任务已关闭，不能再改公共上下文: ${current.id}`)
+        }
+        if (current.rootSessionId === undefined || current.rootSessionId !== callerId) {
+          throw new SocietyError('FORBIDDEN', `只有创建任务 ${taskId} 的会话（root）可以改公共上下文模板`)
+        }
+      })
+      return { taskId: task.id, contextVersion: task.contextVersion }
+    },
+  }
+
   return [
     createTask,
     closeTask,
@@ -662,7 +1013,12 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     listRoles,
     createAgent,
     sendMessage,
+    messageMember,
     listAgents,
+    boardRead,
+    boardPost,
+    boardUpdate,
+    updateTaskContext,
     submitArtifact,
     reviewArtifact,
     finalizeArtifact,

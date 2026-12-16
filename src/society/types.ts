@@ -102,6 +102,14 @@ export interface AgentBinding {
   /** 该任务该角色的序号（1 起，只增不退）。 */
   seq: number
   createdAt: number
+  /**
+   * 创建这个成员的会话 ID（树归属：成员挂在谁下面）。M2.5 之前的记录没有这个字段，
+   * 读出来是 undefined：这种绑定在插件层判不了树归属，成员互发时跳过插件的同树校验
+   * （宿主自己的同树校验仍然生效）。
+   */
+  parentChildId?: string
+  /** clone 模式的来源成员会话 ID；spawn / fork 为空。 */
+  sourceAgentId?: string
 }
 
 /** 渲染好的公共段与其版本。 */
@@ -124,8 +132,13 @@ export interface TaskLedger {
   /**
    * 写 context-template.md。内容确有变化才把 contextVersion +1；
    * 内容相同不动版本（避免无谓地让公共段失效）。
+   * guard 在写队列内、读到任务之后、写任何东西之前执行（抛错则不写）；只能调用不入队的读方法。
    */
-  writeContextTemplate(taskId: string, content: string): Promise<SocietyTask>
+  writeContextTemplate(
+    taskId: string,
+    content: string,
+    guard?: (task: SocietyTask) => Promise<void> | void,
+  ): Promise<SocietyTask>
   /** 取（或渲染）该任务当前版本的公共段：同版本复用同一份文本。 */
   sharedContext(taskId: string): Promise<SharedContext>
   /**
@@ -163,7 +176,7 @@ export interface AgentRegistry {
    * 并把绑定以 reserved 阶段同时写进 agents-index.json 与任务 agents.json。落盘成功才返回。
    */
   reserve(
-    input: { taskId: string; roleId: string },
+    input: { taskId: string; roleId: string; parentChildId?: string; sourceAgentId?: string },
     /**
      * 写队列内、写任何东西之前执行的守卫（抛错则不预留、不消耗序号）。
      * 调用方用它复查前置条件（如角色是否仍存在）；只能调用不入队的读方法（否则自锁）。
@@ -310,6 +323,84 @@ export interface ArtifactStore {
 
 export interface ArtifactStoreDeps {
   ledger: TaskLedger
+  fs?: SocietyFs
+  now?: () => number
+  queue?: WriteQueue
+}
+
+/* ───────────────────────── 看板（M2.5） ───────────────────────── */
+
+/** BOARD.md 的四个固定栏目。 */
+export type BoardSectionId = 'goal' | 'decisions' | 'assignments' | 'rules'
+
+export interface BoardSection {
+  id: BoardSectionId
+  title: string
+  content: string
+}
+
+/** 看板帖子（落盘为 tasks/<taskId>/board/posts/<seq>.md）。发后不可改。 */
+export interface BoardPost {
+  /** 追加式序号（1 起，只增不退），与文件名 <seq>.md 一致。 */
+  seq: number
+  category: string
+  title: string
+  body: string
+  /** 发帖人：成员会话 ID，或 root 会话 ID。由工具层从调用会话反查。 */
+  authorAgentId: string
+  /** 发帖人的角色 ID；root 发帖没有。 */
+  authorRoleId?: string
+  createdAt: number
+}
+
+export interface BoardProblem {
+  file: string
+  reason: string
+}
+
+export interface BoardPostInput {
+  category: string
+  title: string
+  body: string
+  authorAgentId: string
+  authorRoleId?: string
+}
+
+/** 守卫：在看板写队列内、读完目录之后、写盘之前执行（抛错则不写）；只能调用不入队的读方法。 */
+export type BoardGuard = () => Promise<void> | void
+
+export interface BoardSnapshot {
+  sections: BoardSection[]
+  /** BOARD.md 全文（文件还不存在时是初始模板）。 */
+  text: string
+  posts: BoardPost[]
+  /** 已有的最大帖子序号（没有帖子为 0）。 */
+  latestSeq: number
+  /** 读不出来的帖子文件及原因（坏文件不拖垮其余帖子，但要说得出坏在哪）。 */
+  problems: BoardProblem[]
+}
+
+/**
+ * BoardStore：任务看板。BOARD.md 是权威栏目（只有 root 能改），
+ * posts/ 是追加式帖子（序号只增，发后不可改）。身份与权限不在存储层判断，由守卫传入。
+ */
+export interface BoardStore {
+  /** 读 BOARD.md（不存在返回初始四栏目）与 sinceSeq 之后的帖子（不给则全部）。 */
+  read(taskId: string, sinceSeq?: number): Promise<BoardSnapshot>
+  /** 改一个栏目（内容确有变化才写盘）。 */
+  updateSection(
+    taskId: string,
+    section: BoardSectionId,
+    content: string,
+    guard?: BoardGuard,
+  ): Promise<{ sections: BoardSection[]; text: string; changed: boolean }>
+  /** 追加一个帖子：序号 = 已有最大序号 + 1。 */
+  post(taskId: string, input: BoardPostInput, guard?: BoardGuard): Promise<BoardPost>
+}
+
+export interface BoardStoreDeps {
+  /** 数据目录（<dataDir>/tasks/<taskId>/board/…）。 */
+  dataDir: string
   fs?: SocietyFs
   now?: () => number
   queue?: WriteQueue

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createSessionLifecycle, type StartActivationInput } from '../src/society/session-lifecycle.ts'
-import { FakeSubagents, type StartSpec } from './helpers/harness.ts'
+import { FakeSessionQuery, FakeSubagents, type StartSpec } from './helpers/harness.ts'
 
 function lifecycle(host: FakeSubagents | undefined) {
   return createSessionLifecycle({ subagents: () => host })
@@ -109,5 +109,113 @@ describe('SessionLifecycle', () => {
     await expect(
       lifecycle(host).sendMessage({ sender: {}, childId: 'c', content: 'x' }),
     ).rejects.toMatchObject({ code: 'HOST_ERROR' })
+  })
+})
+
+
+describe('SessionLifecycle · fork（M2.5）', () => {
+  it('fork：顶层 provider 传 fork；不带预设时返回值只有 childId', async () => {
+    const host = new FakeSubagents()
+    const result = await lifecycle(host).startActivation({
+      parent: { id: 'parent' },
+      prompt: '接手',
+      childId: 't1-coder-2',
+      label: '编码员·t1',
+      mode: 'fork',
+    })
+
+    expect(result).toEqual({ childId: 't1-coder-2' })
+    const spec = host.activations[0]!
+    expect(spec.provider).toBe('fork')
+    expect(spec.agentPreset).toBeUndefined()
+    expect(spec.agentOptions).toBeUndefined()
+    expect(spec.label).toBe('编码员·t1')
+    expect(spec.childId).toBe('t1-coder-2')
+  })
+
+  it('fork：预设项被去掉并记入 ignored（宿主对 fork 带 preset 会拒；这里主动去掉，不静默丢）', async () => {
+    const host = new FakeSubagents()
+    const result = await lifecycle(host).startActivation({
+      parent: { id: 'parent' },
+      prompt: '接手',
+      childId: 'c',
+      label: 'l',
+      mode: 'fork',
+      agentPreset: { id: 'p' },
+      agentOptions: { agentPreset: { id: 'p2' }, model: 'm' },
+    })
+
+    expect(result).toEqual({ childId: 'c', ignored: ['agentPreset', 'agentOptions.agentPreset'] })
+    const spec = host.activations[0]!
+    expect(spec.provider).toBe('fork')
+    expect(spec.agentPreset).toBeUndefined()
+    expect(spec.agentOptions).toEqual({ model: 'm' })
+  })
+
+  it('spawn：预设项原样透传，返回值不多出 ignored', async () => {
+    const host = new FakeSubagents()
+    const result = await lifecycle(host).startActivation({
+      parent: { id: 'parent' },
+      prompt: '开工',
+      childId: 'c',
+      label: 'l',
+      agentPreset: { id: 'p' },
+      agentOptions: { agentPreset: { id: 'p2' }, model: 'm' },
+    })
+
+    expect(result).toEqual({ childId: 'c' })
+    const spec = host.activations[0]!
+    expect(spec.provider).toBe('spawn')
+    expect(spec.agentPreset).toEqual({ id: 'p' })
+    expect(spec.agentOptions).toEqual({ agentPreset: { id: 'p2' }, model: 'm' })
+  })
+
+  it('未知 mode：INVALID_INPUT，不碰宿主', async () => {
+    const host = new FakeSubagents()
+    const bad = { parent: {}, prompt: 'p', childId: 'c', label: 'l', mode: 'teleport' } as unknown as StartActivationInput
+    await expect(lifecycle(host).startActivation(bad)).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(host.activations).toEqual([])
+  })
+})
+
+describe('SessionLifecycle · readSurface（M2.5）', () => {
+  const event = {
+    seq: 1,
+    type: 'user/message',
+    data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '在吗' }] },
+  }
+
+  it('以方法形式调用宿主 sessionQuery，返回事件列表', async () => {
+    const query = new FakeSessionQuery()
+    query.surfaces.set('s1', [event])
+    const lc = createSessionLifecycle({ subagents: () => undefined, sessionQuery: () => query })
+
+    await expect(lc.readSurface({ sessionId: 's1' })).resolves.toEqual({ events: [event] })
+    expect(query.calls).toEqual(['s1'])
+  })
+
+  it('服务不可用 → HOST_UNAVAILABLE', async () => {
+    await expect(
+      createSessionLifecycle({ subagents: () => undefined }).readSurface({ sessionId: 's1' }),
+    ).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' })
+  })
+
+  it('宿主抛错 → HOST_ERROR（带 cause）；返回形状不对 → HOST_ERROR', async () => {
+    const query = new FakeSessionQuery()
+    const lc = createSessionLifecycle({ subagents: () => undefined, sessionQuery: () => query })
+
+    query.error = new Error('会话已不存在')
+    const thrown = (await lc.readSurface({ sessionId: 's1' }).catch((error: unknown) => error)) as {
+      code?: string
+      cause?: unknown
+    }
+    expect(thrown).toMatchObject({ code: 'HOST_ERROR' })
+    expect(thrown.cause).toBe(query.error)
+
+    query.error = undefined
+    for (const bad of [{ events: '不是数组' }, { events: [{ seq: 'x', type: 'user/message' }] }, null, {}]) {
+      query.result = bad
+      await expect(lc.readSurface({ sessionId: 's1' })).rejects.toMatchObject({ code: 'HOST_ERROR' })
+    }
   })
 })

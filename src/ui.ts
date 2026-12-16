@@ -1,8 +1,8 @@
 /**
  * 预设树 UI 行入口（`@goodjin2/dsh-agent-society/ui`）。
  *
- * inject ['webServer', 'connection', 'agentSociety']：挂三条只读 JSON 路由
- * （/agent-society/{tasks,roles,agents}），与工具行共享同一份模块实例。
+ * inject ['webServer', 'connection', 'agentSociety']：挂四条只读 JSON 路由
+ * （/agent-society/{tasks,roles,agents,artifacts}），与工具行共享同一份模块实例。
  */
 
 import Schema from '@deepseek-ai/schemastery'
