@@ -29,7 +29,7 @@ import { renderRootGuidance } from './root-guidance.ts'
 import { BOARD_SECTION_IDS } from './board-doc.ts'
 import { buildCarriedContext } from './clone-context.ts'
 import { messageOf, requireText } from './fs.ts'
-import { composeActivationPrompt, composeFollowUp, renderIndividualContext } from './prompt.ts'
+import { composeActivationPrompt, composeFollowUp, composeMemberMessage, renderIndividualContext } from './prompt.ts'
 import type { SessionLifecycle } from './session-lifecycle.ts'
 import {
   SocietyError,
@@ -537,7 +537,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const { messageId } = await deps.lifecycle.sendMessage({
         sender,
         childId: target.childId,
-        content: `【来自 ${from.childId}（${from.roleId}）】\n${content}`,
+        content: composeMemberMessage(from.childId, from.roleId, content),
         signal: signalOf(exec),
       })
       return {
@@ -729,6 +729,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
         reviewer: STRING('评审人会话 ID'),
         verdict: { type: 'string', enum: ['approve', 'request_changes'] },
         comment: STRING('评审意见（可选）'),
+        duplicate: { type: 'boolean', description: 'true 表示与这一版本上你最后一条评审完全相同，本次没有追加记录' },
       }),
     ),
     async execute(args, exec) {
@@ -741,7 +742,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       }
       const comment = optionalText(input.comment, 'comment', 2_000)
       const callerId = callerIdOf(exec)
-      const { artifact, version } = await deps.artifacts.review(
+      const { artifact, version, duplicate } = await deps.artifacts.review(
         { taskId, artifactId, verdict, comment, reviewerId: callerId },
         async (_artifact, target) => {
           const caller = await callerInTask(deps, callerId, taskId)
@@ -763,6 +764,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
         reviewer: callerId,
         verdict,
         ...(comment === undefined ? {} : { comment }),
+        duplicate,
       }
     },
   }

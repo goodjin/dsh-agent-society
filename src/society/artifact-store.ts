@@ -45,6 +45,9 @@ const AGENT_ID_MAX = 160
 const SEQ_MAX = 999_999_999
 
 /** 产物 ID：<taskId>-a<seq>。taskId 取「最后一个 -a<数字>」之前的部分，挡住路径穿越。 */
+/** 原子写留下的临时文件名：<目标文件名>.tmp-<pid>-<序号>（见 fs.ts 的 atomicWrite）。 */
+const ORPHAN_TEMP_PATTERN = /^(.+)\.tmp-([0-9]+)-([0-9]+)$/
+
 const ARTIFACT_ID_PATTERN = /^([A-Za-z0-9][A-Za-z0-9-]{0,63})-a([1-9][0-9]{0,8})$/
 
 export function parseArtifactId(value: string): { taskId: string; seq: number } | undefined {
@@ -315,6 +318,17 @@ export function createArtifactStore(dataDir: string, deps: ArtifactStoreDeps): A
           throw new SocietyError('CONFLICT', `产物「${artifact.name}」当前版本已定稿，不能再评审；要改请提交新版本`)
         }
         await guard?.(artifact, version)
+        // 幂等：与这个版本上「最后一条」评审同人、同结论、同意见 → 原样返回，不追加记录。
+        // 结论或意见有变化、或中间隔着别人的评审，都算新的评审，照常追加。
+        const last = version.reviews.at(-1)
+        if (
+          last !== undefined &&
+          last.reviewer === reviewerId &&
+          last.verdict === verdict &&
+          last.comment === comment
+        ) {
+          return { artifact, version, duplicate: true }
+        }
         const review: ArtifactReview = {
           reviewer: reviewerId,
           verdict,
@@ -328,7 +342,7 @@ export function createArtifactStore(dataDir: string, deps: ArtifactStoreDeps): A
         }
         const nextArtifact = replaceCurrent(artifact, next)
         await writeArtifact(nextArtifact)
-        return { artifact: nextArtifact, version: next }
+        return { artifact: nextArtifact, version: next, duplicate: false }
       })
     },
 
@@ -378,9 +392,22 @@ export function createArtifactStore(dataDir: string, deps: ArtifactStoreDeps): A
     async reconcile() {
       const attached: string[] = []
       const missing: string[] = []
+      const removedTemp: string[] = []
       for (const task of await ledger.list()) {
         const listed = new Set(task.artifacts)
         const { artifacts, names } = await scan(task.id)
+        // 顺手清崩溃残留的原子写临时文件（<产物>.json.tmp-<pid>-<序号>）：不清掉会被 list 永久报成坏文件。
+        // 本进程 pid 的临时文件可能是在写的，跳过；删不掉只警告。
+        for (const name of names) {
+          const match = ORPHAN_TEMP_PATTERN.exec(name)
+          if (match === null || match[2] === String(process.pid)) continue
+          try {
+            await fs.remove(join(artifactsDir(task.id), name))
+            removedTemp.push(name)
+          } catch (error) {
+            console.warn(`[dsh-agent-society] 清理临时文件失败 ${name}: ${messageOf(error)}`)
+          }
+        }
         for (const artifact of artifacts) {
           if (listed.has(artifact.id)) continue
           await ledger.attachArtifact(task.id, artifact.id)
@@ -390,7 +417,7 @@ export function createArtifactStore(dataDir: string, deps: ArtifactStoreDeps): A
           if (!names.has(`${id}${RECORD_SUFFIX}`)) missing.push(id)
         }
       }
-      return { attached, missing }
+      return { attached, missing, removedTemp }
     },
   }
 }

@@ -89,6 +89,7 @@ describe('看板存储（BoardStore）', () => {
 
   it('改栏目：内容不变不写盘；改一个栏目不动其它栏目与手工加的栏目', async () => {
     const h = createHarness()
+    await seedTaskAndRole(h)
     const first = await h.board.updateSection(TASK, 'goal', '登录接口可用且有测试')
     expect(first.changed).toBe(true)
     expect(h.fs.files.has(BOARD_PATH)).toBe(true)
@@ -106,6 +107,60 @@ describe('看板存储（BoardStore）', () => {
     expect(updated.sections.find((section) => section.id === 'decisions')!.content).toBe('用 JWT')
     expect(updated.text).toContain('## 临时栏目')
     expect(updated.text).toContain('手工内容')
+  })
+
+  it('看板摘要进公共段：改栏目写盘后版本 +1，之后创建的成员拿到新摘要；发帖不动版本', async () => {
+    const h = createHarness()
+    const { taskId, roleId } = await seedTaskAndRole(h)
+
+    // 栏目都还是占位：公共段里没有看板摘要这一节。
+    const empty = await h.tasks.sharedContext(taskId)
+    expect(empty.text).not.toContain('看板摘要')
+    expect(empty.contextVersion).toBe(1)
+
+    const updated = await h.board.updateSection(taskId, 'goal', '登录接口可用且有测试')
+    expect(updated.changed).toBe(true)
+    expect((await h.tasks.read(taskId)).contextVersion).toBe(2)
+    const after = await h.tasks.sharedContext(taskId)
+    expect(after.contextVersion).toBe(2)
+    expect(after.text).toContain('## 看板摘要')
+    expect(after.text).toContain('- 目标：登录接口可用且有测试')
+    // 没填的栏目不进摘要。
+    expect(after.text).not.toContain('（暂无）')
+
+    // 内容没变：不写盘、不 bump，公共段逐字节不变。
+    const same = await h.board.updateSection(taskId, 'goal', '登录接口可用且有测试')
+    expect(same.changed).toBe(false)
+    expect(await h.tasks.sharedContext(taskId)).toEqual(after)
+
+    // 帖子不进公共段，发帖不 bump。
+    await h.board.post(taskId, { category: '公告', title: '开工', body: '帖子正文', authorAgentId: ROOT })
+    expect((await h.tasks.read(taskId)).contextVersion).toBe(2)
+    expect((await h.tasks.sharedContext(taskId)).text).not.toContain('帖子正文')
+
+    // 成员启动 prompt 的公共段带上摘要；返回的 contextVersion 是新版本。
+    const created = (await h.tool('society_create_agent').execute({ taskId, roleId }, h.exec)) as {
+      contextVersion: number
+    }
+    expect(created.contextVersion).toBe(2)
+    const prompt = JSON.stringify(h.host.activations[0]!.prompt)
+    expect(prompt.slice(0, prompt.indexOf('[个体段]'))).toContain('- 目标：登录接口可用且有测试')
+  })
+
+  it('readSections：只读四个固定栏目，不读帖子；没有 BOARD.md 时是占位栏目', async () => {
+    const h = createHarness()
+    const { taskId } = await seedTaskAndRole(h)
+    expect((await h.board.readSections(taskId)).map((section) => section.content)).toEqual([
+      '（待填写）',
+      '（暂无）',
+      '（暂无）',
+      '（暂无）',
+    ])
+    await h.board.updateSection(taskId, 'rules', '不许改别人的文件')
+    await h.board.post(taskId, { category: '公告', title: 't', body: 'b', authorAgentId: ROOT })
+    const sections = await h.board.readSections(taskId)
+    expect(sections.find((section) => section.id === 'rules')!.content).toBe('不许改别人的文件')
+    expect(h.fs.reads.filter((path) => path.includes('/posts/'))).toHaveLength(0)
   })
 
   it('守卫抛错：什么都不写（发帖、改栏目都如此）', async () => {

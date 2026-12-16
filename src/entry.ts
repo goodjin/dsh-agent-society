@@ -26,7 +26,7 @@ import {
   type SubagentsFace,
 } from './society/session-lifecycle.ts'
 import { createTaskLedger } from './society/task-ledger.ts'
-import type { AgentRegistry, ArtifactStore, BoardStore, RoleStore, TaskLedger } from './society/types.ts'
+import type { AgentRegistry, ArtifactStore, BoardStore, LedgerDeps, RoleStore, TaskLedger } from './society/types.ts'
 
 /** 插件名：必须恰好等于包名（裸包名行同时是宿主根服务行）。 */
 export const name = '@goodjin2/dsh-agent-society'
@@ -83,14 +83,18 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       ? config.dataDir.trim()
       : join(homedir(), '.dsh', 'agent-society')
 
-  const tasks = createTaskLedger(dataDir)
+  // 任务记录与看板互相要用到对方（公共段带看板摘要；改栏目要 bump 公共上下文版本）：
+  // 先建任务记录，建好看板后再把看板挂到任务记录的依赖上（调用时才读，不提前）。
+  const ledgerDeps: LedgerDeps = {}
+  const tasks = createTaskLedger(dataDir, ledgerDeps)
   // 「删角色」与「预留成员绑定」必须互斥：两处共用同一个写队列，
   // 否则一个删角色可以在预留写到一半时插进来，留下指向已删角色的绑定。
   const identityQueue = createWriteQueue()
   const roles = createRoleStore(dataDir, { queue: identityQueue })
   const agents = createAgentRegistry(dataDir, { queue: identityQueue })
   const artifacts = createArtifactStore(dataDir, { ledger: tasks })
-  const board = createBoardStore({ dataDir })
+  const board = createBoardStore({ dataDir, ledger: tasks })
+  ledgerDeps.board = board
   // root 导演指引：缺失种入内置默认、已存在永不覆盖、读失败用内置默认。加载只做一次；
   // 用户改了盘上的文件要重开宿主才生效。
   const rootGuidance = loadRootGuidance(nodeFs(), dataDir)
@@ -152,13 +156,13 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     (error: unknown) => console.warn(`[dsh-agent-society] 读取 ${ROOT_PRESET_FILE} 失败，用内置指引: ${messageOf(error)}`),
   )
 
-  // 启动对账：补登记「有文件、没登记」的产物（只增不减）；失败只警告，不挡装载。
+  // 启动对账：补登记「有文件、没登记」的产物（只增不减），顺手清崩溃残留的临时文件；失败只警告，不挡装载。
   void artifacts.reconcile().then(
-    ({ attached, missing }) => {
-      if (attached.length === 0 && missing.length === 0) return
+    ({ attached, missing, removedTemp }) => {
+      if (attached.length === 0 && missing.length === 0 && removedTemp.length === 0) return
       console.warn(
         `[dsh-agent-society] 产物启动对账：补登记 ${attached.join('、') || '无'}；` +
-          `登记了但文件不在 ${missing.join('、') || '无'}`,
+          `登记了但文件不在 ${missing.join('、') || '无'}；清掉残留临时文件 ${removedTemp.length} 个`,
       )
     },
     (error: unknown) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`),

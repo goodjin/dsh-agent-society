@@ -462,7 +462,14 @@ describe('产物工具（M2）', () => {
       reviewer: bob,
       verdict: 'approve',
       comment: '结构清楚',
+      duplicate: false,
     })
+    // 同人同结论同意见再评一次：原样返回 duplicate=true，不追加评审记录。
+    const repeated = await reviewArtifact(h, taskId, asSession(bob), submitted.artifactId, 'approve', {
+      comment: '结构清楚',
+    })
+    expect(repeated).toMatchObject({ status: 'approved', duplicate: true })
+    expect((await h.artifacts.read(taskId, submitted.artifactId)).versions[0]!.reviews).toHaveLength(1)
 
     const finalized = await finalizeArtifact(h, taskId, h.exec, submitted.artifactId)
     expect(finalized).toMatchObject({ version: 1, status: 'final', alreadyFinal: false })

@@ -115,6 +115,57 @@ describe('ArtifactStore', () => {
     expect(again.version.reviews).toHaveLength(1)
   })
 
+  it('重复评审幂等：同人同结论同意见（且是最后一条）原样返回不追加；结论或意见变化、隔着别人的评审都追加', async () => {
+    const { fs, artifacts } = await seeded()
+    await artifacts.submit(submission())
+
+    const first = await artifacts.review(approve('child-2', '可以'))
+    expect(first.duplicate).toBe(false)
+    const again = await artifacts.review(approve('child-2', '可以'))
+    expect(again.duplicate).toBe(true)
+    expect(again.version.reviews).toHaveLength(1)
+    expect(fs.files.get(ARTIFACT_PATH)).toBe(fs.files.get(ARTIFACT_PATH))
+
+    // 意见变了：追加。
+    const reworded = await artifacts.review(approve('child-2', '再改个措辞'))
+    expect(reworded.duplicate).toBe(false)
+    expect(reworded.version.reviews).toHaveLength(2)
+    // 结论变了：追加并改状态。
+    const changes = await artifacts.review({ ...approve('child-2'), verdict: 'request_changes' })
+    expect(changes.duplicate).toBe(false)
+    expect(changes.version.status).toBe('draft')
+    expect(changes.version.reviews).toHaveLength(3)
+    // 隔着别人的评审再重复自己更早那条：算新的评审，照常追加并生效。
+    const other = await artifacts.review(approve('child-3'))
+    expect(other.version.status).toBe('approved')
+    const revoked = await artifacts.review({ ...approve('child-2'), verdict: 'request_changes' })
+    expect(revoked.duplicate).toBe(false)
+    expect(revoked.version.status).toBe('draft')
+    expect(revoked.version.reviews).toHaveLength(5)
+  })
+
+  it('启动对账顺手清掉崩溃残留的临时文件；本进程 pid 的临时文件不动', async () => {
+    const { fs, artifacts } = await seeded()
+    await artifacts.submit(submission())
+    const orphan = `${ARTIFACT_PATH}.tmp-999999-7`
+    const live = `${ARTIFACT_PATH}.tmp-${process.pid}-1`
+    fs.files.set(orphan, '半截')
+    fs.files.set(live, '正在写')
+    // 清掉之前：list 把临时文件报成坏文件。
+    expect((await artifacts.list({ taskId: TASK_ID })).problems.map((problem) => problem.file)).toContain(
+      `${ARTIFACT_ID}.json.tmp-999999-7`,
+    )
+
+    const result = await artifacts.reconcile()
+    expect(result.removedTemp).toEqual([`${ARTIFACT_ID}.json.tmp-999999-7`])
+    expect(fs.files.has(orphan)).toBe(false)
+    expect(fs.files.has(live)).toBe(true)
+    // 本进程 pid 的那个还在（可能正在写），list 照旧如实报它；孤儿那个不再被报。
+    expect((await artifacts.list({ taskId: TASK_ID })).problems.map((problem) => problem.file)).toEqual([
+      `${ARTIFACT_ID}.json.tmp-${process.pid}-1`,
+    ])
+  })
+
   it('非法状态转移一律 CONFLICT：draft 定稿、final 再审；不存在的任务或产物 NOT_FOUND', async () => {
     const { artifacts } = await seeded()
     await artifacts.submit(submission())
@@ -305,7 +356,7 @@ describe('ArtifactStore', () => {
     expect((await tasks.read(TASK_ID)).artifacts).toEqual(['task-1-a9', ARTIFACT_ID, 'task-1-a2'])
 
     const second = await artifacts.reconcile()
-    expect(second).toEqual({ attached: [], missing: ['task-1-a9'] })
+    expect(second).toEqual({ attached: [], missing: ['task-1-a9'], removedTemp: [] })
     expect((await tasks.read(TASK_ID)).artifacts).toEqual(['task-1-a9', ARTIFACT_ID, 'task-1-a2'])
   })
 

@@ -8,6 +8,11 @@
  * 序号以 posts/ 目录里的文件名为准：下一个 = 已有最大 + 1。文件读不出来（坏文件）
  * 也照样占着它的序号，不会被后面的帖子顶掉；坏文件进 problems，不拖垮其余帖子。
  *
+ * 栏目会进成员启动 prompt 的公共段（看板摘要）：栏目确有变化并写盘之后，把任务的公共上下文版本 +1，
+ * 之后创建的成员拿到新的摘要。帖子不进公共段，发帖不动版本。
+ * 先写 BOARD.md、再 bump：两步之间崩溃只会让摘要停在旧版，直到下次改栏目；反过来做会留下
+ * 「新版本号对应旧摘要」的缓存，更糟。
+ *
  * 身份与权限（谁能改栏目、谁能发帖、任务是否开放）不在存储层判断：
  * 调用方通过守卫传入，守卫在写队列内、读完目录之后、写盘之前执行。
  */
@@ -116,6 +121,11 @@ export function createBoardStore(deps: BoardStoreDeps): BoardStore {
   }
 
   return {
+    async readSections(taskId) {
+      const id = requireTaskId(taskId)
+      return boardSections(await readBoard(id))
+    },
+
     async read(taskId, sinceSeq) {
       const id = requireTaskId(taskId)
       let since = 0
@@ -141,13 +151,16 @@ export function createBoardStore(deps: BoardStoreDeps): BoardStore {
       const sectionId = requireSection(section)
       if (typeof content !== 'string') throw new SocietyError('INVALID_INPUT', 'content 必须是字符串')
       if (content.length > SECTION_MAX) throw new SocietyError('INVALID_INPUT', `content 超过 ${SECTION_MAX} 个字符`)
-      return enqueue(async () => {
+      const result = await enqueue(async () => {
         const blocks = await readBoard(id)
         await guard?.()
         const next = replaceBoardSection(blocks, sectionId, content)
         if (next.changed) await atomicWrite(fs, boardPath(id), renderBoardDocument(next.blocks))
         return { sections: boardSections(next.blocks), text: renderBoardDocument(next.blocks), changed: next.changed }
       })
+      // 写盘之后再 bump（出了看板队列再做：bump 走任务记录自己的写队列）。内容没变不 bump。
+      if (result.changed) await deps.ledger?.bumpContextVersion(id)
+      return result
     },
 
     async post(taskId, input, guard) {

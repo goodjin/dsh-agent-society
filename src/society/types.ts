@@ -60,8 +60,8 @@ export interface SocietyTask {
   status: TaskStatus
   createdAt: number
   /**
-   * 公共上下文版本。context-template.md 内容变更时 +1；
-   * 同一 (taskId, contextVersion) 渲染出的公共段逐字节一致。
+   * 公共上下文版本。context-template.md 内容变更、或 BOARD.md 权威栏目变更时 +1；
+   * 同一 (taskId, contextVersion) 渲染出的公共段逐字节一致（帖子不进公共段，发帖不 bump）。
    */
   contextVersion: number
   /** 成员共享的工作区目录（绝对路径）。 */
@@ -142,6 +142,11 @@ export interface TaskLedger {
   /** 取（或渲染）该任务当前版本的公共段：同版本复用同一份文本。 */
   sharedContext(taskId: string): Promise<SharedContext>
   /**
+   * 公共上下文版本 +1（内容没变不调）。给 TaskLedger 之外、也会进公共段的内容用：
+   * 目前只有 BOARD.md 的权威栏目（由 BoardStore 在栏目写盘之后调）。排队读-改-写。
+   */
+  bumpContextVersion(taskId: string): Promise<SocietyTask>
+  /**
    * 把产物 ID 登记进任务记录（幂等；排队读-改-写）。
    * 产物文件由 ArtifactStore 先写好再调它，两步之间崩溃留下的缺口由启动对账补。
    */
@@ -194,6 +199,11 @@ export interface AgentRegistry {
 
 export interface LedgerDeps {
   fs?: SocietyFs
+  /**
+   * 看板栏目来源（只读 BOARD.md 的固定栏目）：给了就渲染进公共段的「看板摘要」。
+   * BoardStore 反过来依赖 isTaskId，所以这里不直接构造，由装配方在两边都建好后挂上。
+   */
+  board?: Pick<BoardStore, 'readSections'>
   now?: () => number
   uuid?: () => string
   /** 写队列；不传则本模块自建一个。 */
@@ -300,11 +310,14 @@ export interface ArtifactStore {
     input: ArtifactSubmitInput,
     guard?: ArtifactGuard,
   ): Promise<{ artifact: Artifact; version: ArtifactVersion; created: boolean }>
-  /** 评审当前版本：approve → approved；request_changes → draft。final 版本拒绝。 */
+  /**
+   * 评审当前版本：approve → approved；request_changes → draft。final 版本拒绝。
+   * 幂等：同人同结论同意见重复评审（且是这一版本的最后一条）原样返回，duplicate=true，不追加记录。
+   */
   review(
     input: ArtifactReviewInput,
     guard?: ArtifactGuard,
-  ): Promise<{ artifact: Artifact; version: ArtifactVersion }>
+  ): Promise<{ artifact: Artifact; version: ArtifactVersion; duplicate: boolean }>
   /** 定稿当前版本：只认 approved；已是 final 则原样返回（alreadyFinal）。 */
   finalize(
     input: ArtifactFinalizeInput,
@@ -317,8 +330,11 @@ export interface ArtifactStore {
     category?: string
     status?: ArtifactStatus
   }): Promise<{ artifacts: Artifact[]; problems: ArtifactProblem[] }>
-  /** 启动对账：文件在、没登记的补登记；登记了、文件不在的只报告（只增不减）。 */
-  reconcile(): Promise<{ attached: string[]; missing: string[] }>
+  /**
+   * 启动对账：文件在、没登记的补登记；登记了、文件不在的只报告（只增不减）；
+   * 顺手清掉产物目录里其它进程崩溃残留的原子写临时文件。
+   */
+  reconcile(): Promise<{ attached: string[]; missing: string[]; removedTemp: string[] }>
 }
 
 export interface ArtifactStoreDeps {
@@ -385,6 +401,8 @@ export interface BoardSnapshot {
  * posts/ 是追加式帖子（序号只增，发后不可改）。身份与权限不在存储层判断，由守卫传入。
  */
 export interface BoardStore {
+  /** 只读 BOARD.md 的四个固定栏目（不读帖子；文件不存在返回初始占位栏目）。 */
+  readSections(taskId: string): Promise<BoardSection[]>
   /** 读 BOARD.md（不存在返回初始四栏目）与 sinceSeq 之后的帖子（不给则全部）。 */
   read(taskId: string, sinceSeq?: number): Promise<BoardSnapshot>
   /** 改一个栏目（内容确有变化才写盘）。 */
@@ -401,6 +419,11 @@ export interface BoardStore {
 export interface BoardStoreDeps {
   /** 数据目录（<dataDir>/tasks/<taskId>/board/…）。 */
   dataDir: string
+  /**
+   * 任务记录：栏目确有变化并写盘之后把公共上下文版本 +1（公共段带看板摘要，摘要要跟着变）。
+   * 不给则不 bump（只有测试会省）。
+   */
+  ledger?: Pick<TaskLedger, 'bumpContextVersion'>
   fs?: SocietyFs
   now?: () => number
   queue?: WriteQueue

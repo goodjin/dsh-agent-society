@@ -17,7 +17,7 @@ import {
 } from '../../src/society/session-lifecycle.ts'
 import { createTaskLedger } from '../../src/society/task-ledger.ts'
 import { buildSocietyTools, type ToolDefinition } from '../../src/society/tools.ts'
-import type { AgentRegistry, ArtifactStore, BoardStore, RoleStore, TaskLedger } from '../../src/society/types.ts'
+import type { AgentRegistry, ArtifactStore, BoardStore, LedgerDeps, RoleStore, TaskLedger } from '../../src/society/types.ts'
 import { MemoryFs } from './memory-fs.ts'
 
 export const DATA_DIR = '/data'
@@ -125,11 +125,12 @@ export interface Harness {
 
 export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
   let taskSeq = 0
-  const tasks = createTaskLedger(DATA_DIR, {
+  const ledgerDeps: LedgerDeps = {
     fs,
     uuid: () => `task-${String(++taskSeq).padStart(4, '0')}`,
     now: () => 1_700_000_000_000 + taskSeq,
-  })
+  }
+  const tasks = createTaskLedger(DATA_DIR, ledgerDeps)
   // 与 entry.ts 一样：角色与成员登记共用一个写队列。
   const identityQueue = createWriteQueue()
   const roles = createRoleStore(DATA_DIR, { fs, queue: identityQueue })
@@ -141,7 +142,9 @@ export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
     now: () => 1_700_000_000_000 + ++artifactSeq,
   })
   let boardSeq = 0
-  const board = createBoardStore({ dataDir: DATA_DIR, fs, now: () => 1_700_000_000_000 + ++boardSeq })
+  const board = createBoardStore({ dataDir: DATA_DIR, ledger: tasks, fs, now: () => 1_700_000_000_000 + ++boardSeq })
+  // 与 entry.ts 同样的挂法：建好看板后挂到任务记录的依赖上（测试装配里 ledgerDeps 是同一个对象）。
+  Object.assign(ledgerDeps, { board })
   const host = new FakeSubagents()
   const sessionQuery = new FakeSessionQuery()
   const lifecycle = createSessionLifecycle({ subagents: () => host, sessionQuery: () => sessionQuery })

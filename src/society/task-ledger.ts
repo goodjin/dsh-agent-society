@@ -9,13 +9,16 @@
  * 公共段按 (taskId, contextVersion) 缓存文本：同版本复用同一份，
  * 保证同一任务的成员拿到逐字节一致的前缀。手工改 context-template.md 不会 bump 版本，
  * 已缓存的文本继续沿用（M1 已知限制）。
+ *
+ * 公共段还带一段「看板摘要」：BOARD.md 的四个固定栏目（不含帖子）。栏目由 BoardStore 在写盘后
+ * 调 bumpContextVersion 让版本 +1；帖子不进公共段，发帖不 bump。
  */
 
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
 import { atomicWrite, createWriteQueue, isEnoent, nodeFs, requireText } from './fs.ts'
-import { renderSharedContext } from './prompt.ts'
+import { renderBoardSummary, renderSharedContext } from './prompt.ts'
 import { SocietyError, type LedgerDeps, type SocietyTask, type TaskLedger } from './types.ts'
 
 const TASKS_DIR = 'tasks'
@@ -224,12 +227,23 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
       })
     },
 
+    // 读-改-写整段排队：与 close / writeContextTemplate / attachArtifact 互斥。
+    async bumpContextVersion(taskId) {
+      return enqueue(async () => {
+        const task = await readTask(taskId)
+        const bumped: SocietyTask = { ...task, contextVersion: task.contextVersion + 1 }
+        await writeTask(bumped)
+        return bumped
+      })
+    },
+
     async sharedContext(taskId) {
       const task = await readTask(taskId)
       const key = `${task.id}@${task.contextVersion}`
       const cached = snapshots.get(key)
       if (cached !== undefined) return { contextVersion: task.contextVersion, text: cached }
-      const text = renderSharedContext(task, await readTemplate(task.id))
+      const boardSections = deps.board === undefined ? [] : await deps.board.readSections(task.id)
+      const text = renderSharedContext(task, await readTemplate(task.id), renderBoardSummary(boardSections))
       snapshots.set(key, text)
       return { contextVersion: task.contextVersion, text }
     },
