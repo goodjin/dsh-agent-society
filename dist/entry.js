@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 
-//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -301,7 +301,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region ../../node_modules/@deepseek-ai/cordis/lib/index.js
+//#region node_modules/@deepseek-ai/cordis/lib/index.js
 /** Ordered collection of disposable values with O(1) deletion by value. */
 var DisposableList = class {
 	sn = 0;
@@ -2298,7 +2298,7 @@ var Context = class Context$1 {
 };
 
 //#endregion
-//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
