@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createTaskLedger } from '../src/society/task-ledger.ts'
-import { MemoryFs } from './helpers/memory-fs.ts'
+import { gateFirstRead, MemoryFs } from './helpers/memory-fs.ts'
 
 const DIR = '/data'
 const TASK_PATH = '/data/tasks/task-1/task.json'
@@ -76,6 +76,25 @@ describe('TaskLedger', () => {
     expect((await tasks.writeContextTemplate('task-1', '接口契约 v2')).contextVersion).toBe(3)
     expect(await tasks.readContextTemplate('task-1')).toBe('接口契约 v2')
     expect(fs.files.get(TEMPLATE_PATH)).toBe('接口契约 v2')
+  })
+
+  it('并发 close 与 writeContextTemplate：读-改-写整段排队，不丢 bump、不把任务改回 open', async () => {
+    const fs = new MemoryFs()
+    const tasks = ledger(fs)
+    await tasks.create({ title: 'A', goal: 'G' })
+    // close 读到旧记录后停住；写模板此时才进来。两段读-改-写必须一前一后，不能互相覆盖。
+    const gate = gateFirstRead(fs, TASK_PATH)
+
+    const closing = tasks.close('task-1')
+    await gate.reached
+    const writing = tasks.writeContextTemplate('task-1', '接口契约 v2')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    gate.release()
+
+    await closing
+    expect((await writing).contextVersion).toBe(2)
+    expect(await tasks.read('task-1')).toMatchObject({ status: 'closed', contextVersion: 2 })
+    expect(await tasks.readContextTemplate('task-1')).toBe('接口契约 v2')
   })
 
   it('公共段：同版本两次渲染逐字节一致，第二次不重读模板', async () => {

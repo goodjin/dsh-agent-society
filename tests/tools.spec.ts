@@ -4,6 +4,7 @@ import { formatChildId } from '../src/society/agent-registry.ts'
 import { INDIVIDUAL_MARK, SHARED_MARK } from '../src/society/prompt.ts'
 import type { AgentBinding } from '../src/society/types.ts'
 import { createHarness, seedTaskAndRole, type Harness } from './helpers/harness.ts'
+import { gateFirstRead, MemoryFs } from './helpers/memory-fs.ts'
 
 function indexAgents(h: Harness): Record<string, AgentBinding> {
   return (h.fs.json(h.indexPath) as { agents: Record<string, AgentBinding> }).agents
@@ -196,6 +197,47 @@ describe('society_create_agent（四条铁律）', () => {
     expect(result.phase).toBe('reserved')
     expect(result.phaseError).toContain('阶段更新失败')
     expect(indexAgents(h)[formatChildId(taskId, roleId, 1)]).toMatchObject({ phase: 'reserved' })
+    expect(h.host.activations).toHaveLength(1)
+  })
+})
+
+describe('删角色与预留绑定的并发（TOCTOU）', () => {
+  it('角色在「读过之后、预留之前」被删：create_agent 拒绝，不留指向已删角色的绑定', async () => {
+    const fs = new MemoryFs()
+    const h = createHarness(fs)
+    const { taskId, roleId } = await seedTaskAndRole(h)
+    // create_agent 读完角色文件后停住；delete_role 完整跑完，再放行。
+    const gate = gateFirstRead(fs, `/data/roles/${roleId}.md`)
+
+    const creating = h.tool('society_create_agent').execute({ taskId, roleId }, h.exec)
+    await gate.reached
+    expect(await h.tool('society_delete_role').execute({ roleId }, h.exec)).toEqual({ roleId, deleted: true })
+    gate.release()
+
+    await expect(creating).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    expect(fs.files.has(h.indexPath)).toBe(false)
+    expect(h.host.activations).toHaveLength(0)
+    await expect(h.roles.read(roleId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+  })
+
+  it('预留进行到一半时删角色：删除等预留落盘后复查占用，被拒；角色与绑定都在', async () => {
+    const fs = new MemoryFs()
+    const h = createHarness(fs)
+    const { taskId, roleId } = await seedTaskAndRole(h)
+    // 预留读到成员索引后停住（绑定还没落盘）；此时发起删角色。
+    const gate = gateFirstRead(fs, h.indexPath)
+
+    const creating = h.tool('society_create_agent').execute({ taskId, roleId }, h.exec)
+    await gate.reached
+    const deleting = h.tool('society_delete_role').execute({ roleId }, h.exec)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    gate.release()
+
+    await expect(deleting).rejects.toMatchObject({ code: 'CONFLICT' })
+    const created = (await creating) as { childId: string; phase: string }
+    expect(created.phase).toBe('active')
+    expect(Object.keys(indexAgents(h))).toEqual([created.childId])
+    expect(await h.roles.read(roleId)).toMatchObject({ id: roleId })
     expect(h.host.activations).toHaveLength(1)
   })
 })

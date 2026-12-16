@@ -7,7 +7,7 @@
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { SocietyError, type SocietyFs } from './types.ts'
+import { SocietyError, type SocietyFs, type WriteQueue } from './types.ts'
 
 /** node:fs/promises 的适配面。 */
 export function nodeFs(): SocietyFs {
@@ -66,7 +66,7 @@ export async function readJsonFile(fs: SocietyFs, path: string, what: string): P
 }
 
 /** 串行写队列：把「读-改-写」整段排队，避免并发调用互相覆盖。 */
-export function createWriteQueue(): <T>(job: () => Promise<T>) => Promise<T> {
+export function createWriteQueue(): WriteQueue {
   let chain: Promise<unknown> = Promise.resolve()
   return <T>(job: () => Promise<T>): Promise<T> => {
     const run = chain.then(job, job)

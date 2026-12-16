@@ -107,7 +107,7 @@ function sortBindings(rows: AgentBinding[]): AgentBinding[] {
 export function createAgentRegistry(dataDir: string, deps: RegistryDeps = {}): AgentRegistry {
   const fs = deps.fs ?? nodeFs()
   const now = deps.now ?? (() => Date.now())
-  const enqueue = createWriteQueue()
+  const enqueue = deps.queue ?? createWriteQueue()
 
   const indexPath = join(dataDir, INDEX_FILE)
   const shardPath = (taskId: string): string => join(dataDir, 'tasks', taskId, SHARD_FILE)
@@ -137,7 +137,7 @@ export function createAgentRegistry(dataDir: string, deps: RegistryDeps = {}): A
     atomicWrite(fs, shardPath(taskId), `${JSON.stringify(shard, null, 2)}\n`)
 
   return {
-    async reserve(input) {
+    async reserve(input, guard) {
       if (typeof input.taskId !== 'string' || !isTaskId(input.taskId)) {
         throw new SocietyError('INVALID_INPUT', `非法任务 ID: ${String(input.taskId)}`)
       }
@@ -146,6 +146,8 @@ export function createAgentRegistry(dataDir: string, deps: RegistryDeps = {}): A
       }
       const { taskId, roleId } = input
       return enqueue(async () => {
+        // 守卫最先跑：前置条件已不成立（如角色刚被删）就什么都不写，序号也不消耗。
+        await guard?.()
         const index = await readIndex()
         const shard = await readShard(taskId)
         // ① 序号 = 该任务该角色已用序号 + 1；撞到已存在的 childId 就继续往后取。

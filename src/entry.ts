@@ -13,6 +13,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 
 import { createAgentRegistry } from './society/agent-registry.ts'
+import { createWriteQueue } from './society/fs.ts'
 import { createRoleStore } from './society/role-store.ts'
 import { createSessionLifecycle, type SessionLifecycle, type SubagentsFace } from './society/session-lifecycle.ts'
 import { createTaskLedger } from './society/task-ledger.ts'
@@ -65,8 +66,11 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
       : join(homedir(), '.dsh', 'agent-society')
 
   const tasks = createTaskLedger(dataDir)
-  const roles = createRoleStore(dataDir)
-  const agents = createAgentRegistry(dataDir)
+  // 「删角色」与「预留成员绑定」必须互斥：两处共用同一个写队列，
+  // 否则一个删角色可以在预留写到一半时插进来，留下指向已删角色的绑定。
+  const identityQueue = createWriteQueue()
+  const roles = createRoleStore(dataDir, { queue: identityQueue })
+  const agents = createAgentRegistry(dataDir, { queue: identityQueue })
 
   // 宿主子代理服务：机会式依赖。行不声明 subagents（缺它时整行会停在待装载），
   // 而是在调用时现取；取不到就让 create_agent / send_message 明确报 HOST_UNAVAILABLE。

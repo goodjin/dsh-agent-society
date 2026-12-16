@@ -40,7 +40,7 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
   const fs = deps.fs ?? nodeFs()
   const rolesDir = join(dataDir, 'roles')
   const rolePath = (id: string): string => join(rolesDir, `${id}${ROLE_EXT}`)
-  const enqueue = createWriteQueue()
+  const enqueue = deps.queue ?? createWriteQueue()
   const warned = new Set<string>()
   let lastProblems: RoleProblem[] = []
 
@@ -110,11 +110,13 @@ export function createRoleStore(dataDir: string, deps: RoleStoreDeps = {}): Role
       return files
     },
 
-    async remove(key) {
+    async remove(key, guard) {
       const wanted = requireText(key, 'roleId', KEY_MAX)
       return enqueue(async () => {
         const target = find(await readAll(), wanted)
         if (target === undefined) return false
+        // 守卫在队列内、删文件之前跑：它看到的是最新状态，抛错则角色原样保留。
+        await guard?.(target)
         await fs.remove(rolePath(target.id))
         return true
       })

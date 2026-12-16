@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { deriveRoleId, parseRoleDocument, ROLE_FENCE_END, ROLE_FENCE_START } from '../src/society/role-doc.ts'
 import { createRoleStore } from '../src/society/role-store.ts'
+import { SocietyError } from '../src/society/types.ts'
 import { MemoryFs } from './helpers/memory-fs.ts'
 
 const DIR = '/data'
@@ -70,6 +71,25 @@ describe('RoleStore', () => {
     expect(await roles.remove(b.id)).toBe(true)
     expect(await roles.list()).toEqual([])
     expect(await roles.problems()).toEqual([])
+  })
+
+  it('remove 的守卫在写队列内、删文件之前执行：抛错则角色原样保留', async () => {
+    const fs = new MemoryFs()
+    const roles = store(fs)
+    const role = await roles.create({ name: '编码员', description: 'a', promptBody: 'a' })
+    const seen: string[] = []
+
+    await expect(
+      roles.remove(role.id, (target) => {
+        seen.push(target.id)
+        throw new SocietyError('CONFLICT', '仍在用')
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+    expect(seen).toEqual([role.id])
+    expect(await roles.list()).toEqual([role])
+    // 角色不存在时守卫不会被调用。
+    expect(await roles.remove('查无此人', () => Promise.reject(new Error('不该被调用')))).toBe(false)
   })
 
   it('坏文件不拖垮其余角色，但记进 problems', async () => {

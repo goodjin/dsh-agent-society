@@ -1,4 +1,4 @@
-//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -257,7 +257,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;

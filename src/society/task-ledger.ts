@@ -14,7 +14,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
-import { atomicWrite, isEnoent, nodeFs, requireText } from './fs.ts'
+import { atomicWrite, createWriteQueue, isEnoent, nodeFs, requireText } from './fs.ts'
 import { renderSharedContext } from './prompt.ts'
 import { SocietyError, type LedgerDeps, type SocietyTask, type TaskLedger } from './types.ts'
 
@@ -72,6 +72,7 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
   const fs = deps.fs ?? nodeFs()
   const now = deps.now ?? (() => Date.now())
   const uuid = deps.uuid ?? (() => randomUUID())
+  const enqueue = deps.queue ?? createWriteQueue()
 
   const tasksDir = join(dataDir, TASKS_DIR)
   const taskDir = (id: string): string => join(tasksDir, id)
@@ -163,25 +164,30 @@ export function createTaskLedger(dataDir: string, deps: LedgerDeps = {}): TaskLe
       return tasks
     },
 
+    // 读-改-写整段排队：并发的 close / writeContextTemplate 不会互相覆盖（丢 bump 或把任务改回 open）。
     async close(taskId) {
-      const task = await readTask(taskId)
-      if (task.status === 'closed') return task
-      const closed: SocietyTask = { ...task, status: 'closed' }
-      await writeTask(closed)
-      return closed
+      return enqueue(async () => {
+        const task = await readTask(taskId)
+        if (task.status === 'closed') return task
+        const closed: SocietyTask = { ...task, status: 'closed' }
+        await writeTask(closed)
+        return closed
+      })
     },
 
     readContextTemplate: readTemplate,
 
     async writeContextTemplate(taskId, content) {
       if (typeof content !== 'string') throw new SocietyError('INVALID_INPUT', 'content 必须是字符串')
-      const task = await readTask(taskId)
-      const current = await readTemplate(task.id)
-      if (current === content) return task
-      await atomicWrite(fs, templatePath(task.id), content)
-      const bumped: SocietyTask = { ...task, contextVersion: task.contextVersion + 1 }
-      await writeTask(bumped)
-      return bumped
+      return enqueue(async () => {
+        const task = await readTask(taskId)
+        const current = await readTemplate(task.id)
+        if (current === content) return task
+        await atomicWrite(fs, templatePath(task.id), content)
+        const bumped: SocietyTask = { ...task, contextVersion: task.contextVersion + 1 }
+        await writeTask(bumped)
+        return bumped
+      })
     },
 
     async sharedContext(taskId) {

@@ -42,6 +42,12 @@ export interface SocietyFs {
   remove(path: string): Promise<void>
 }
 
+/**
+ * 串行写队列：把「读-改-写」整段排队，避免并发调用互相覆盖。
+ * 需要互相排斥的两处写（如「删角色」与「写成员绑定」）必须共用同一个队列实例。
+ */
+export type WriteQueue = <T>(job: () => Promise<T>) => Promise<T>
+
 export type TaskStatus = 'open' | 'closed'
 
 /** 任务记录（落盘为 tasks/<id>/task.json，字段就是这七个）。 */
@@ -122,8 +128,12 @@ export interface RoleStore {
   read(key: string): Promise<RoleTemplate>
   /** 列全部角色（按名称排序）。 */
   list(): Promise<RoleTemplate[]>
-  /** 按 roleId 或名称删除；不存在返回 false。 */
-  remove(key: string): Promise<boolean>
+  /**
+   * 按 roleId 或名称删除；不存在返回 false。
+   * guard 在写队列内、定位到角色之后、删文件之前执行：它看到的是最新状态，
+   * 抛错则角色原样保留。guard 里只能调用不入队的读方法（否则自锁）。
+   */
+  remove(key: string, guard?: (role: RoleTemplate) => Promise<void> | void): Promise<boolean>
   /** 当前读不出来的角色文件及原因（坏文件不拖垮其余角色，但要说得出坏在哪）。 */
   problems(): Promise<RoleProblem[]>
 }
@@ -138,7 +148,14 @@ export interface AgentRegistry {
    * 铁律① + ②：预分配 childId（序号 = 该任务该角色已用序号 + 1，只增不退），
    * 并把绑定以 reserved 阶段同时写进 agents-index.json 与任务 agents.json。落盘成功才返回。
    */
-  reserve(input: { taskId: string; roleId: string }): Promise<AgentBinding>
+  reserve(
+    input: { taskId: string; roleId: string },
+    /**
+     * 写队列内、写任何东西之前执行的守卫（抛错则不预留、不消耗序号）。
+     * 调用方用它复查前置条件（如角色是否仍存在）；只能调用不入队的读方法（否则自锁）。
+     */
+    guard?: () => Promise<void> | void,
+  ): Promise<AgentBinding>
   /** 会话启动成功后把阶段推进到 active。 */
   markStarted(childId: string): Promise<AgentBinding>
   /** 铁律④：只删该 childId 这一行（两处），序号不回退；非 reserved 行拒绝撤销。 */
@@ -152,13 +169,19 @@ export interface LedgerDeps {
   fs?: SocietyFs
   now?: () => number
   uuid?: () => string
+  /** 写队列；不传则本模块自建一个。 */
+  queue?: WriteQueue
 }
 
 export interface RoleStoreDeps {
   fs?: SocietyFs
+  /** 写队列；不传则本模块自建一个。与 AgentRegistry 共用同一个实例才能互斥。 */
+  queue?: WriteQueue
 }
 
 export interface RegistryDeps {
   fs?: SocietyFs
   now?: () => number
+  /** 写队列；不传则本模块自建一个。与 RoleStore 共用同一个实例才能互斥。 */
+  queue?: WriteQueue
 }

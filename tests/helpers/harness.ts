@@ -4,6 +4,7 @@
  */
 
 import { createAgentRegistry } from '../../src/society/agent-registry.ts'
+import { createWriteQueue } from '../../src/society/fs.ts'
 import { createRoleStore } from '../../src/society/role-store.ts'
 import {
   createSessionLifecycle,
@@ -88,16 +89,17 @@ export interface Harness {
   shardPath(taskId: string): string
 }
 
-export function createHarness(): Harness {
-  const fs = new MemoryFs()
+export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
   let taskSeq = 0
   const tasks = createTaskLedger(DATA_DIR, {
     fs,
     uuid: () => `task-${String(++taskSeq).padStart(4, '0')}`,
     now: () => 1_700_000_000_000 + taskSeq,
   })
-  const roles = createRoleStore(DATA_DIR, { fs })
-  const agents = createAgentRegistry(DATA_DIR, { fs, now: () => 1_700_000_000_000 + taskSeq })
+  // 与 entry.ts 一样：角色与成员登记共用一个写队列。
+  const identityQueue = createWriteQueue()
+  const roles = createRoleStore(DATA_DIR, { fs, queue: identityQueue })
+  const agents = createAgentRegistry(DATA_DIR, { fs, now: () => 1_700_000_000_000 + taskSeq, queue: identityQueue })
   const host = new FakeSubagents()
   const lifecycle = createSessionLifecycle({ subagents: () => host })
   const tools = buildSocietyTools({ tasks, roles, agents, lifecycle })

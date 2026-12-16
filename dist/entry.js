@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 
-//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -301,7 +301,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region node_modules/@deepseek-ai/cordis/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cordis/lib/index.js
 /** Ordered collection of disposable values with O(1) deletion by value. */
 var DisposableList = class {
 	sn = 0;
@@ -2298,7 +2298,7 @@ var Context = class Context$1 {
 };
 
 //#endregion
-//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -3091,6 +3091,7 @@ function createTaskLedger(dataDir, deps = {}) {
 	const fs = deps.fs ?? nodeFs();
 	const now = deps.now ?? (() => Date.now());
 	const uuid = deps.uuid ?? (() => randomUUID());
+	const enqueue = deps.queue ?? createWriteQueue();
 	const tasksDir = join(dataDir, TASKS_DIR);
 	const taskDir = (id) => join(tasksDir, id);
 	const taskPath = (id) => join(taskDir(id), TASK_FILE);
@@ -3172,27 +3173,31 @@ function createTaskLedger(dataDir, deps = {}) {
 			return tasks;
 		},
 		async close(taskId) {
-			const task = await readTask(taskId);
-			if (task.status === "closed") return task;
-			const closed = {
-				...task,
-				status: "closed"
-			};
-			await writeTask(closed);
-			return closed;
+			return enqueue(async () => {
+				const task = await readTask(taskId);
+				if (task.status === "closed") return task;
+				const closed = {
+					...task,
+					status: "closed"
+				};
+				await writeTask(closed);
+				return closed;
+			});
 		},
 		readContextTemplate: readTemplate,
 		async writeContextTemplate(taskId, content) {
 			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
-			const task = await readTask(taskId);
-			if (await readTemplate(task.id) === content) return task;
-			await atomicWrite(fs, templatePath(task.id), content);
-			const bumped = {
-				...task,
-				contextVersion: task.contextVersion + 1
-			};
-			await writeTask(bumped);
-			return bumped;
+			return enqueue(async () => {
+				const task = await readTask(taskId);
+				if (await readTemplate(task.id) === content) return task;
+				await atomicWrite(fs, templatePath(task.id), content);
+				const bumped = {
+					...task,
+					contextVersion: task.contextVersion + 1
+				};
+				await writeTask(bumped);
+				return bumped;
+			});
 		},
 		async sharedContext(taskId) {
 			const task = await readTask(taskId);
@@ -3265,7 +3270,7 @@ function sortBindings(rows) {
 function createAgentRegistry(dataDir, deps = {}) {
 	const fs = deps.fs ?? nodeFs();
 	const now = deps.now ?? (() => Date.now());
-	const enqueue = createWriteQueue();
+	const enqueue = deps.queue ?? createWriteQueue();
 	const indexPath = join(dataDir, INDEX_FILE);
 	const shardPath = (taskId) => join(dataDir, "tasks", taskId, SHARD_FILE);
 	const readIndex = async () => {
@@ -3290,11 +3295,12 @@ function createAgentRegistry(dataDir, deps = {}) {
 	const writeIndex = (index) => atomicWrite(fs, indexPath, `${JSON.stringify(index, null, 2)}\n`);
 	const writeShard = (taskId, shard) => atomicWrite(fs, shardPath(taskId), `${JSON.stringify(shard, null, 2)}\n`);
 	return {
-		async reserve(input) {
+		async reserve(input, guard) {
 			if (typeof input.taskId !== "string" || !isTaskId(input.taskId)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(input.taskId)}`);
 			if (typeof input.roleId !== "string" || !ROLE_ID_PATTERN.test(input.roleId)) throw new SocietyError("INVALID_INPUT", `非法角色 ID: ${String(input.roleId)}`);
 			const { taskId, roleId } = input;
 			return enqueue(async () => {
+				await guard?.();
 				const index = await readIndex();
 				const shard = await readShard(taskId);
 				let seq = (shard.sequences[roleId] ?? 0) + 1;
@@ -3466,7 +3472,7 @@ function createRoleStore(dataDir, deps = {}) {
 	const fs = deps.fs ?? nodeFs();
 	const rolesDir = join(dataDir, "roles");
 	const rolePath = (id) => join(rolesDir, `${id}${ROLE_EXT}`);
-	const enqueue = createWriteQueue();
+	const enqueue = deps.queue ?? createWriteQueue();
 	const warned = /* @__PURE__ */ new Set();
 	let lastProblems = [];
 	const readAll = async () => {
@@ -3534,11 +3540,12 @@ function createRoleStore(dataDir, deps = {}) {
 			files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1);
 			return files;
 		},
-		async remove(key) {
+		async remove(key, guard) {
 			const wanted = requireText(key, "roleId", KEY_MAX);
 			return enqueue(async () => {
 				const target = find(await readAll(), wanted);
 				if (target === void 0) return false;
+				await guard?.(target);
 				await fs.remove(rolePath(target.id));
 				return true;
 			});
@@ -3621,8 +3628,9 @@ function apply(ctx, rawConfig) {
 	const config = rawConfig ?? {};
 	const dataDir = typeof config.dataDir === "string" && config.dataDir.trim() !== "" ? config.dataDir.trim() : join(homedir(), ".dsh", "agent-society");
 	const tasks = createTaskLedger(dataDir);
-	const roles = createRoleStore(dataDir);
-	const agents = createAgentRegistry(dataDir);
+	const identityQueue = createWriteQueue();
+	const roles = createRoleStore(dataDir, { queue: identityQueue });
+	const agents = createAgentRegistry(dataDir, { queue: identityQueue });
 	let subagentsFace;
 	const service = {
 		dataDir,

@@ -76,3 +76,32 @@ export class MemoryFs implements SocietyFs {
     return [...this.files.keys()].filter((path) => path.includes('.tmp-'))
   }
 }
+
+/**
+ * 给某条路径的「第一次读」装一道闸：读完之后停住，等 release() 放行。
+ * 用来把并发调用摆成确定的先后（例如「A 读完旧记录后停住，B 完整跑完，再放行 A」）。
+ */
+export function gateFirstRead(fs: MemoryFs, target: string): { reached: Promise<void>; release: () => void } {
+  const original = fs.readFile.bind(fs)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let markReached!: () => void
+  const reached = new Promise<void>((resolve) => {
+    markReached = resolve
+  })
+  let armed = true
+  fs.readFile = async (path: string): Promise<string> => {
+    try {
+      return await original(path)
+    } finally {
+      if (armed && path === target) {
+        armed = false
+        markReached()
+        await gate
+      }
+    }
+  }
+  return { reached, release }
+}

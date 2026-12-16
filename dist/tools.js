@@ -1,7 +1,7 @@
 import "node:fs/promises";
 import "node:path";
 
-//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -260,7 +260,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -1141,14 +1141,16 @@ function buildSocietyTools(deps) {
 			async execute(args) {
 				const input = asObject(args, "society_delete_role 参数");
 				const role = await deps.roles.read(requireText(input.roleId, "roleId", 128));
-				const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === role.id);
-				const openTasks = /* @__PURE__ */ new Set();
-				for (const binding of bindings) {
-					if (openTasks.has(binding.taskId)) continue;
-					if ((await deps.tasks.read(binding.taskId)).status === "open") openTasks.add(binding.taskId);
-				}
-				if (openTasks.size > 0) throw new SocietyError("CONFLICT", `角色 ${role.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join("、")}），不能删除`);
-				const deleted = await deps.roles.remove(role.id);
+				const deleted = await deps.roles.remove(role.id, async (target) => {
+					const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === target.id);
+					const openTasks = /* @__PURE__ */ new Set();
+					for (const binding of bindings) {
+						if (openTasks.has(binding.taskId)) continue;
+						if ((await deps.tasks.read(binding.taskId)).status === "open") openTasks.add(binding.taskId);
+					}
+					if (openTasks.size > 0) throw new SocietyError("CONFLICT", `角色 ${target.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join("、")}），不能删除`);
+				});
+				if (!deleted) throw new SocietyError("NOT_FOUND", `角色不存在: ${role.id}`);
 				return {
 					roleId: role.id,
 					deleted
@@ -1204,6 +1206,8 @@ function buildSocietyTools(deps) {
 				const binding = await deps.agents.reserve({
 					taskId: task.id,
 					roleId: role.id
+				}, async () => {
+					await deps.roles.read(role.id);
 				});
 				try {
 					const shared = await deps.tasks.sharedContext(task.id);

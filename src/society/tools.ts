@@ -193,16 +193,21 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const input = asObject(args, 'society_delete_role 参数')
       const role = await deps.roles.read(requireText(input.roleId, 'roleId', 128))
       // 成员续投消息要读角色文件取职责要点；删掉在用角色会让 send_message 失效，所以拒绝。
-      const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === role.id)
-      const openTasks = new Set<string>()
-      for (const binding of bindings) {
-        if (openTasks.has(binding.taskId)) continue
-        if ((await deps.tasks.read(binding.taskId)).status === 'open') openTasks.add(binding.taskId)
-      }
-      if (openTasks.size > 0) {
-        throw new SocietyError('CONFLICT', `角色 ${role.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join('、')}），不能删除`)
-      }
-      const deleted = await deps.roles.remove(role.id)
+      // 占用检查放进 remove 的写队列里（与预留成员绑定共用同一个队列）：
+      // 检查与删除之间不会再插进一条新的绑定。
+      const deleted = await deps.roles.remove(role.id, async (target) => {
+        const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === target.id)
+        const openTasks = new Set<string>()
+        for (const binding of bindings) {
+          if (openTasks.has(binding.taskId)) continue
+          if ((await deps.tasks.read(binding.taskId)).status === 'open') openTasks.add(binding.taskId)
+        }
+        if (openTasks.size > 0) {
+          throw new SocietyError('CONFLICT', `角色 ${target.name} 仍被未关闭任务的成员使用（任务 ${[...openTasks].join('、')}），不能删除`)
+        }
+      })
+      // 读之后、排队之前角色已被别人删掉。
+      if (!deleted) throw new SocietyError('NOT_FOUND', `角色不存在: ${role.id}`)
       return { roleId: role.id, deleted }
     },
   }
@@ -253,7 +258,11 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const role = await deps.roles.read(roleId)
 
       // ① + ②：预分配 childId，两处落盘成功才往下走。
-      const binding = await deps.agents.reserve({ taskId: task.id, roleId: role.id })
+      // 上面那次读角色不入队：读完之后角色可能已被删。在预留的写队列里（与删角色共用）复查一次，
+      // 角色不在就拒绝，不留下指向已删角色的绑定。roles.read 是不入队的纯读，不会自锁。
+      const binding = await deps.agents.reserve({ taskId: task.id, roleId: role.id }, async () => {
+        await deps.roles.read(role.id)
+      })
       try {
         const shared = await deps.tasks.sharedContext(task.id)
         const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing))

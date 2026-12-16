@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createAgentRegistry, formatChildId, taskShortId } from '../src/society/agent-registry.ts'
-import type { AgentBinding } from '../src/society/types.ts'
+import { SocietyError, type AgentBinding } from '../src/society/types.ts'
 import { MemoryFs } from './helpers/memory-fs.ts'
 
 const DIR = '/data'
@@ -80,6 +80,21 @@ describe('AgentRegistry', () => {
     expect(Object.keys(agentsOf(fs, SHARD))).toHaveLength(1)
     expect(sequencesOf(fs, SHARD).coder).toBe(2)
     expect(await agents.listByTask('task-1')).toHaveLength(1)
+  })
+
+  it('reserve 的守卫最先执行：抛错则不预留、不消耗序号', async () => {
+    const fs = new MemoryFs()
+    const agents = registry(fs)
+
+    await expect(
+      agents.reserve({ taskId: 'task-1', roleId: 'coder' }, () => {
+        throw new SocietyError('NOT_FOUND', '角色不存在')
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+    expect(fs.files.has(INDEX)).toBe(false)
+    expect(fs.files.has(SHARD)).toBe(false)
+    expect((await agents.reserve({ taskId: 'task-1', roleId: 'coder' })).seq).toBe(1)
   })
 
   it('启动后标记 active，两处同步', async () => {
