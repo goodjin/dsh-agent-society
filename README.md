@@ -2,7 +2,8 @@
 
 DSH 插件：**任务 → 角色 → 成员会话 → 产物** 的编排底座。宿主侧先跑通最小一圈：建任务、
 建角色、按角色起成员会话、给成员续投消息、查清单（M1）；M2 加产物登记、评审与定稿；
-M2.5 加三种组队方式、成员之间的点对点消息与任务看板。只做宿主侧，不含界面。
+M2.5 加三种组队方式、成员之间的点对点消息与任务看板；之后加 root 导演指引（随建任务注入）。
+只做宿主侧，不含界面。
 
 ## 范围（M1 + M2 + M2.5）
 
@@ -89,22 +90,17 @@ M2.5 加三种组队方式、成员之间的点对点消息与任务看板。只
 - **任务关闭后**：提交、评审、定稿都被拒绝，查看仍可用。
 - **身份与权限在写队列里判定**：成员数、任务状态以写盘那一刻的记录为准。
 
-给 root 会话的提示词要点（插件不自动注入，需写进 root 自己的提示词）：
+## root 导演指引（随 create_task 注入）
 
-1. 成员有产出时，让它用 `society_submit_artifact` 登记，并写清变更说明与派生来源。
-2. 评审用 `society_review_artifact`，不要批准自己提交的版本。
-3. 定稿用 `society_finalize_artifact`，只由 root 做；final 之后再改要重新走一遍评审。
-4. 组队先想清楚用哪种方式：讲得清就用 spawn；自己已经聊了很多背景就用 fork；接手别人做到一半的活
-   就用 clone（不是等价克隆，成员看不到工具输出）。
-5. 对成员追加要求用 `society_send_message`；成员之间点对点用 `society_message_member`，
-   但那只是「投进收件箱」，要紧的事要在看板上留帖。
-6. 公告、决策、提问、进展发看板 `society_board_post`；BOARD.md 的栏目口径只有 root 能改
-   （`society_board_update`）。
-7. 规则、契约这类所有成员都要知道的事写进任务上下文模板（`society_update_task_context`），
-   不要在每条 briefing 里重复。
+调 `society_create_task` 的会话就是这个任务的 root（任务总管）。插件在**建任务那一刻**把一段
+「你是本任务的任务总管（root / 导演）」加组队指引（三种方式怎么选、公共上下文写在哪、怎么沟通、
+谁负责收口）放进该工具返回值的 `rootGuidance` 字段，只注入这一次：不进成员会话的启动 prompt，
+不进任何系统提示词通道，也没有新增注入机制。
 
-仓库根目录的 `root-preset.md` 是这批要点的成稿，可直接放进 root 会话的提示词；插件不读取它，
-也不会自动注入。
+- **内置默认**在 `src/society/root-guidance.ts` 的 `ROOT_GUIDANCE`（约 3 KB）；仓库根的
+  `root-preset.md` 收录同一份正文（有测试保证一致），只是给人看的副本。
+- **可覆盖**：数据目录根下的 `root-preset.md`。插件启动时发现它缺失就种入内置默认；已存在则永不
+  覆盖，用用户的那一份；读失败或内容为空时退回内置默认。改完要重开宿主才生效。
 
 ## 构建、测试
 
@@ -133,6 +129,7 @@ tasks/<taskId>/board/posts/<seq>.md 看板帖子（追加式，发后不可改�
 tasks/<taskId>/artifacts/<taskId>-a<序号>.json  产物记录（含版本链与评审）
 roles/<roleId>.md                   角色模板
 agents-index.json                   成员索引（权威）
+root-preset.md                     root 导演指引（可改；缺失时插件种入内置默认）
 ```
 
 工具行依赖宿主的 `tools` 与本插件的 `agentSociety`；UI 行依赖 `webServer`、`connection`
@@ -149,6 +146,7 @@ src/ui.ts                    UI 行
 src/society/types.ts         共享类型、存储接口、结构化错误
 src/society/fs.ts            文件系统窄面、原子写、写队列
 src/society/prompt.ts        公共段 / 个体段 / 续投行装配（纯函数）
+src/society/root-guidance.ts root 导演指引：内置正文、dataDir 覆盖与种入
 src/society/task-ledger.ts   TaskLedger
 src/society/role-doc.ts      角色文档的序列化与解析
 src/society/role-store.ts    RoleStore
@@ -183,4 +181,3 @@ dist/                        构建产物（入库）
 - 成员没有独立的完结态：`society_message_member` 的「目标已完结」按「任务已关闭」判。
 - M2.5 之前建的成员绑定没有 `parentChildId`，插件层的同树校验对它们跳过，只剩宿主自己的同树校验。
 - 看板内容不进成员启动 prompt 的公共段，成员要知道看板上的事得自己 `society_board_read`。
-- `root-preset.md` 是交给使用者的提示词文本，插件没有加载它的机制。

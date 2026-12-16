@@ -34,6 +34,7 @@ export function apply(ctx: ToolsContext): () => void {
     lifecycle: ctx.agentSociety.lifecycle,
     artifacts: ctx.agentSociety.artifacts,
     board: ctx.agentSociety.board,
+    rootGuidance: () => ctx.agentSociety.rootGuidance,
   })
   const disposers = definitions.map((definition) => ctx.tools.register(definition))
   return () => {

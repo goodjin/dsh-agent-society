@@ -3,7 +3,8 @@
  *
  * 负责建六个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
  * AgentRegistry / ArtifactStore / BoardStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
- * 本行不做按会话的事：没有系统提示词注入，没有监听。
+ * 本行不做按会话的事：没有系统提示词注入，没有监听。root 导演指引只在建任务那一刻
+ * 随 society_create_task 的返回值注入（见 root-guidance.ts），不经过这里之外的任何通道。
  */
 
 import { homedir } from 'node:os'
@@ -15,8 +16,9 @@ import Schema from '@deepseek-ai/schemastery'
 import { createAgentRegistry } from './society/agent-registry.ts'
 import { createArtifactStore } from './society/artifact-store.ts'
 import { createBoardStore } from './society/board-store.ts'
-import { createWriteQueue } from './society/fs.ts'
+import { createWriteQueue, nodeFs } from './society/fs.ts'
 import { createRoleStore } from './society/role-store.ts'
+import { loadRootGuidance, ROOT_GUIDANCE, ROOT_PRESET_FILE } from './society/root-guidance.ts'
 import {
   createSessionLifecycle,
   type SessionLifecycle,
@@ -45,6 +47,8 @@ export interface AgentSocietyService {
   artifacts: ArtifactStore
   board: BoardStore
   lifecycle: SessionLifecycle
+  /** root 导演指引全文（建任务时随 create_task 返回值注入；来源见 root-guidance.ts）。 */
+  rootGuidance: string
 }
 
 interface EntryContext {
@@ -87,6 +91,9 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
   const agents = createAgentRegistry(dataDir, { queue: identityQueue })
   const artifacts = createArtifactStore(dataDir, { ledger: tasks })
   const board = createBoardStore({ dataDir })
+  // root 导演指引：缺失种入内置默认、已存在永不覆盖、读失败用内置默认。加载只做一次；
+  // 用户改了盘上的文件要重开宿主才生效。
+  const rootGuidance = loadRootGuidance(nodeFs(), dataDir)
 
   // 宿主子代理服务：机会式依赖。行不声明 subagents（缺它时整行会停在待装载），
   // 而是在调用时现取；取不到就让 create_agent / send_message 明确报 HOST_UNAVAILABLE。
@@ -125,7 +132,25 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
     },
   })
 
-  const service: AgentSocietyService = { dataDir, tasks, roles, agents, artifacts, board, lifecycle }
+  const service: AgentSocietyService = {
+    dataDir,
+    tasks,
+    roles,
+    agents,
+    artifacts,
+    board,
+    lifecycle,
+    get rootGuidance() {
+      return loadedGuidance
+    },
+  }
+  let loadedGuidance: string = ROOT_GUIDANCE
+  void rootGuidance.then(
+    (text) => {
+      loadedGuidance = text
+    },
+    (error: unknown) => console.warn(`[dsh-agent-society] 读取 ${ROOT_PRESET_FILE} 失败，用内置指引: ${messageOf(error)}`),
+  )
 
   // 启动对账：补登记「有文件、没登记」的产物（只增不减）；失败只警告，不挡装载。
   void artifacts.reconcile().then(

@@ -25,6 +25,7 @@
  */
 
 import { projectArtifact } from './artifact-store.ts'
+import { renderRootGuidance } from './root-guidance.ts'
 import { BOARD_SECTION_IDS } from './board-doc.ts'
 import { buildCarriedContext } from './clone-context.ts'
 import { messageOf, requireText } from './fs.ts'
@@ -67,6 +68,8 @@ export interface SocietyToolDeps {
   lifecycle: SessionLifecycle
   artifacts: ArtifactStore
   board: BoardStore
+  /** root 导演指引全文（调用时现取：装载初期可能还是内置默认）。 */
+  rootGuidance: () => string
 }
 
 /* ───────────────────────── 边界守卫 ───────────────────────── */
@@ -130,6 +133,7 @@ const TASK_OUTPUT = objectSchema({
   createdAt: { type: 'number', description: '创建时间（毫秒时间戳）' },
   contextVersion: { type: 'number', description: '公共上下文版本' },
   workspace: STRING('成员共享的工作区目录'),
+  rootGuidance: STRING('任务总管（root / 导演）指引：组队怎么选、怎么沟通、怎么收口'),
 })
 
 const ROLE_OUTPUT = objectSchema({
@@ -186,7 +190,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   const createTask: ToolDefinition = {
     name: 'society_create_task',
     description:
-      '新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 society_create_agent / society_list_agents 都用它。',
+      '新建一个 Agent Society 任务：落盘任务记录并建工作区目录。调用它的会话成为这个任务的 root（任务总管），返回值里附一段 root 指引（组队、沟通、收口）。返回 taskId，后续 society_create_agent / society_list_agents 都用它。',
     parameters: objectSchema(
       {
         title: STRING('任务标题（单行）'),
@@ -211,6 +215,8 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
         createdAt: task.createdAt,
         contextVersion: task.contextVersion,
         workspace: task.workspace,
+        // 只在建任务这一刻注入一次：调用会话从此是这个任务的 root。
+        rootGuidance: renderRootGuidance(deps.rootGuidance()),
       }
     },
   }

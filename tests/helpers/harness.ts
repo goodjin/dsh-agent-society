@@ -7,6 +7,7 @@ import { createAgentRegistry } from '../../src/society/agent-registry.ts'
 import { createArtifactStore } from '../../src/society/artifact-store.ts'
 import { createBoardStore } from '../../src/society/board-store.ts'
 import { createWriteQueue } from '../../src/society/fs.ts'
+import { ROOT_GUIDANCE } from '../../src/society/root-guidance.ts'
 import { createRoleStore } from '../../src/society/role-store.ts'
 import {
   createSessionLifecycle,
@@ -144,7 +145,7 @@ export function createHarness(fs: MemoryFs = new MemoryFs()): Harness {
   const host = new FakeSubagents()
   const sessionQuery = new FakeSessionQuery()
   const lifecycle = createSessionLifecycle({ subagents: () => host, sessionQuery: () => sessionQuery })
-  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle, artifacts, board })
+  const tools = buildSocietyTools({ tasks, roles, agents, lifecycle, artifacts, board, rootGuidance: () => ROOT_GUIDANCE })
   return {
     fs,
     tasks,
