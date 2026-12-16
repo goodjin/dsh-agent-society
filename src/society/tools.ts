@@ -899,8 +899,11 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       const input = asObject(args, 'society_board_post 参数')
       const taskId = requireText(input.taskId, 'taskId', 64)
       const callerId = callerIdOf(exec)
+      // 角色要在入队前反查好：它要写进落盘的帖子文件，不只是返回值。
+      // （root 不是成员，没有角色。）
+      const caller = await callerInTask(deps, callerId, taskId)
+      const authorRoleId = caller.member?.roleId
       // 分类、标题、正文由 BoardStore 统一校验（长度、单行化）。
-      let authorRoleId: string | undefined
       const post = await deps.board.post(
         taskId,
         {
@@ -908,21 +911,20 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
           title: input.title as string,
           body: input.body as string,
           authorAgentId: callerId,
+          ...(authorRoleId === undefined ? {} : { authorRoleId }),
         },
         async () => {
-          const caller = await callerInTask(deps, callerId, taskId)
-          requireOpenTask(caller.task, '再发帖')
-          if (!caller.isRoot && !caller.isMember) {
+          // 权限仍在写队列里、写盘前按此刻的记录判定。
+          const current = await callerInTask(deps, callerId, taskId)
+          requireOpenTask(current.task, '再发帖')
+          if (!current.isRoot && !current.isMember) {
             throw new SocietyError('FORBIDDEN', `只有任务 ${taskId} 的成员或创建它的会话可以在看板上发帖`)
           }
-          // 角色以发帖那一刻的成员记录为准（root 不是成员，没有角色）。
-          authorRoleId = caller.member?.roleId
         },
       )
       return {
         taskId,
         ...post,
-        ...(authorRoleId === undefined ? {} : { authorRoleId }),
         note: '帖子已发布：序号只增，发布后不可修改或删除。',
       }
     },

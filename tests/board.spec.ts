@@ -17,6 +17,13 @@ async function member(h: Harness, taskId: string, roleId: string): Promise<strin
   return created.childId
 }
 
+/** 直接从内存盘上读 posts/<seq>.md 围栏里的 JSON（不经过 BoardStore 的读路径）。 */
+function readPostMeta(h: Harness, seq: number): Record<string, unknown> {
+  const text = h.fs.files.get(postPath(seq))
+  if (text === undefined) throw new Error(`盘上没有帖子文件 ${seq}.md`)
+  return JSON.parse(text.split('\n')[1] ?? '') as Record<string, unknown>
+}
+
 describe('看板存储（BoardStore）', () => {
   it('还没有 BOARD.md：读出初始四栏目，无帖子', async () => {
     const h = createHarness()
@@ -179,6 +186,9 @@ describe('看板工具', () => {
     })
     expect(byMember.note).toContain('不可修改')
 
+    // 落盘的帖子文件也要带角色，不只返回值带：否则 board_read 回读时成员帖的角色就丢了。
+    expect(readPostMeta(h, 1)).toMatchObject({ authorAgentId: agent, authorRoleId: roleId })
+
     const byRoot = await call<BoardPost & { taskId: string }>(h, 'society_board_post', {
       taskId,
       category: '公告',
@@ -187,6 +197,15 @@ describe('看板工具', () => {
     })
     expect(byRoot).toMatchObject({ seq: 2, authorAgentId: ROOT })
     expect(byRoot.authorRoleId).toBeUndefined()
+
+    // root 不是成员：落盘文件里不该出现 authorRoleId 这个键。
+    const rootMeta = readPostMeta(h, 2)
+    expect(rootMeta.authorAgentId).toBe(ROOT)
+    expect(rootMeta.authorRoleId).toBeUndefined()
+
+    // 从盘上回读：成员帖带角色，root 帖没有。
+    const reread = await call<{ posts: BoardPost[] }>(h, 'society_board_read', { taskId })
+    expect(reread.posts.map((post) => post.authorRoleId)).toEqual([roleId, undefined])
 
     const snapshot = await call<{ posts: BoardPost[]; latestSeq: number }>(h, 'society_board_read', { taskId, sinceSeq: 1 })
     expect(snapshot.posts.map((post) => post.seq)).toEqual([2])

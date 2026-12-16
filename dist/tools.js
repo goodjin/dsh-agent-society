@@ -2,7 +2,7 @@ import "node:path";
 import "node:fs/promises";
 import "node:crypto";
 
-//#region node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region ../../node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -261,7 +261,7 @@ var Time;
 })(Time || (Time = {}));
 
 //#endregion
-//#region node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region ../../node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -2039,21 +2039,20 @@ function buildSocietyTools(deps) {
 				const input = asObject(args, "society_board_post 参数");
 				const taskId = requireText(input.taskId, "taskId", 64);
 				const callerId = callerIdOf(exec);
-				let authorRoleId;
+				const authorRoleId = (await callerInTask(deps, callerId, taskId)).member?.roleId;
 				return {
 					taskId,
 					...await deps.board.post(taskId, {
 						category: input.category,
 						title: input.title,
 						body: input.body,
-						authorAgentId: callerId
+						authorAgentId: callerId,
+						...authorRoleId === void 0 ? {} : { authorRoleId }
 					}, async () => {
-						const caller = await callerInTask(deps, callerId, taskId);
-						requireOpenTask(caller.task, "再发帖");
-						if (!caller.isRoot && !caller.isMember) throw new SocietyError("FORBIDDEN", `只有任务 ${taskId} 的成员或创建它的会话可以在看板上发帖`);
-						authorRoleId = caller.member?.roleId;
+						const current = await callerInTask(deps, callerId, taskId);
+						requireOpenTask(current.task, "再发帖");
+						if (!current.isRoot && !current.isMember) throw new SocietyError("FORBIDDEN", `只有任务 ${taskId} 的成员或创建它的会话可以在看板上发帖`);
 					}),
-					...authorRoleId === void 0 ? {} : { authorRoleId },
 					note: "帖子已发布：序号只增，发布后不可修改或删除。"
 				};
 			}
