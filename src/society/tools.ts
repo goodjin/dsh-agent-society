@@ -1,6 +1,11 @@
 /**
- * 面向模型的八个工具：任务（create_task / close_task）、角色（create_role / delete_role /
- * list_roles）、成员（create_agent / send_message / list_agents）。
+ * 面向模型的八个工具：任务（society_create_task / society_close_task）、角色
+ * （society_create_role / society_delete_role / society_list_roles）、成员
+ * （society_create_agent / society_send_message / society_list_agents）。
+ *
+ * 【工具名一律带 society_ 前缀】宿主原生自带 send_message、list_agents，插件同名注册会被宿主
+ * 静默遮蔽：模型工具表里是宿主定义，插件这两条永远调不到且没有任何警告（M1 实机验收踩过）。
+ * 容器惯例也是插件工具带前缀（router_、mileone_）。
  *
  * 参数用原生 JSON Schema 描述；execute 在边界守卫后转交存储或会话生命周期；
  * SocietyError 原样上抛（宿主按 code 收敛为 isError），render 输出与返回值一致的 JSON 文本。
@@ -114,9 +119,9 @@ const BINDING_OUTPUT = objectSchema({
 
 export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   const createTask: ToolDefinition = {
-    name: 'create_task',
+    name: 'society_create_task',
     description:
-      '新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 create_agent / list_agents 都用它。',
+      '新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 society_create_agent / society_list_agents 都用它。',
     parameters: objectSchema(
       {
         title: STRING('任务标题（单行）'),
@@ -126,7 +131,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     ),
     output: jsonOutput(TASK_OUTPUT),
     async execute(args) {
-      const input = asObject(args, 'create_task 参数')
+      const input = asObject(args, 'society_create_task 参数')
       const task = await deps.tasks.create({
         title: requireText(input.title, 'title', 200),
         goal: requireText(input.goal, 'goal', 20_000),
@@ -144,19 +149,19 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   }
 
   const closeTask: ToolDefinition = {
-    name: 'close_task',
+    name: 'society_close_task',
     description: '关闭任务（幂等）。任务关闭后不能再创建成员，也不能再给它的成员发消息。',
     parameters: objectSchema({ taskId: STRING('任务 ID') }, ['taskId']),
     output: jsonOutput(objectSchema({ taskId: STRING('任务 ID'), status: { type: 'string', enum: ['closed'] } })),
     async execute(args) {
-      const input = asObject(args, 'close_task 参数')
+      const input = asObject(args, 'society_close_task 参数')
       const task = await deps.tasks.close(requireText(input.taskId, 'taskId', 64))
       return { taskId: task.id, status: task.status }
     },
   }
 
   const createRole: ToolDefinition = {
-    name: 'create_role',
+    name: 'society_create_role',
     description:
       '新建一个角色：名称全局唯一。description 是一句话摘要，promptBody 是职责正文（会作为成员个体段注入给该角色的每个成员）。',
     parameters: objectSchema(
@@ -169,7 +174,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
     ),
     output: jsonOutput(ROLE_OUTPUT),
     async execute(args) {
-      const input = asObject(args, 'create_role 参数')
+      const input = asObject(args, 'society_create_role 参数')
       const role = await deps.roles.create({
         name: requireText(input.name, 'name', 64),
         description: requireText(input.description, 'description', 500),
@@ -180,12 +185,12 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   }
 
   const deleteRole: ToolDefinition = {
-    name: 'delete_role',
+    name: 'society_delete_role',
     description: '按 roleId 删除角色。仍被未关闭任务的成员使用的角色不能删除（先关任务或不再使用）。',
     parameters: objectSchema({ roleId: STRING('角色 ID') }, ['roleId']),
     output: jsonOutput(objectSchema({ roleId: STRING('角色 ID'), deleted: { type: 'boolean' } })),
     async execute(args) {
-      const input = asObject(args, 'delete_role 参数')
+      const input = asObject(args, 'society_delete_role 参数')
       const role = await deps.roles.read(requireText(input.roleId, 'roleId', 128))
       // 成员续投消息要读角色文件取职责要点；删掉在用角色会让 send_message 失效，所以拒绝。
       const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === role.id)
@@ -203,25 +208,25 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   }
 
   const listRoles: ToolDefinition = {
-    name: 'list_roles',
+    name: 'society_list_roles',
     description: '列出全部角色（roleId、名称、摘要）。',
     parameters: objectSchema({}),
     output: jsonOutput(objectSchema({ roles: { type: 'array', items: ROLE_OUTPUT } })),
     async execute(args) {
-      asObject(args, 'list_roles 参数')
+      asObject(args, 'society_list_roles 参数')
       const roles = await deps.roles.list()
       return { roles: roles.map((role) => ({ roleId: role.id, name: role.name, description: role.description })) }
     },
   }
 
   const createAgent: ToolDefinition = {
-    name: 'create_agent',
+    name: 'society_create_agent',
     description:
       '给任务创建一个成员会话（spawn 模式）：预分配 childId、先落盘绑定、再启动会话。briefing 是给这个成员的一次性交办，可省略。返回 childId。',
     parameters: objectSchema(
       {
         taskId: STRING('任务 ID'),
-        roleId: STRING('角色 ID（用 list_roles 查）'),
+        roleId: STRING('角色 ID（用 society_list_roles 查）'),
         briefing: STRING('给这个成员的一次性交办（可选）'),
       },
       ['taskId', 'roleId'],
@@ -235,7 +240,7 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       },
     }),
     async execute(args, exec) {
-      const input = asObject(args, 'create_agent 参数')
+      const input = asObject(args, 'society_create_agent 参数')
       const taskId = requireText(input.taskId, 'taskId', 64)
       const roleId = requireText(input.roleId, 'roleId', 128)
       const briefing = optionalText(input.briefing, 'briefing', 20_000)
@@ -252,7 +257,14 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
       try {
         const shared = await deps.tasks.sharedContext(task.id)
         const prompt = composeActivationPrompt(shared.text, renderIndividualContext(role, briefing))
-        const started = await deps.lifecycle.startActivation({ parent, prompt, childId: binding.childId, signal })
+        // label 必须是字符串（宿主写子会话档案时要求），格式照 dsh-router 的惯例。
+        const started = await deps.lifecycle.startActivation({
+          parent,
+          prompt,
+          childId: binding.childId,
+          label: `${role.name}·${task.id}`,
+          signal,
+        })
 
         // 成员已经起来了：阶段更新失败不能回滚（回滚会丢掉对活会话的跟踪），如实带回。
         let phase: 'reserved' | 'active' = 'active'
@@ -286,18 +298,18 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   }
 
   const sendMessage: ToolDefinition = {
-    name: 'send_message',
+    name: 'society_send_message',
     description: '给已有成员会话续投一条消息。消息末尾自动附一行「任务上下文 + 职责要点」，防止成员压缩后忘了自己的职责。',
     parameters: objectSchema(
       {
-        agentId: STRING('成员会话 ID（create_agent 返回的 childId）'),
+        agentId: STRING('成员会话 ID（society_create_agent 返回的 childId）'),
         content: STRING('消息内容'),
       },
       ['agentId', 'content'],
     ),
     output: jsonOutput(objectSchema({ agentId: STRING('成员会话 ID'), messageId: STRING('宿主返回的消息 ID') })),
     async execute(args, exec) {
-      const input = asObject(args, 'send_message 参数')
+      const input = asObject(args, 'society_send_message 参数')
       const agentId = requireText(input.agentId, 'agentId', 160)
       const content = requireText(input.content, 'content', 100_000)
       const binding = await deps.agents.get(agentId)
@@ -317,12 +329,12 @@ export function buildSocietyTools(deps: SocietyToolDeps): ToolDefinition[] {
   }
 
   const listAgents: ToolDefinition = {
-    name: 'list_agents',
+    name: 'society_list_agents',
     description: '列出任务下的成员（childId、角色、阶段、序号）。',
     parameters: objectSchema({ taskId: STRING('任务 ID') }, ['taskId']),
     output: jsonOutput(objectSchema({ taskId: STRING('任务 ID'), agents: { type: 'array', items: BINDING_OUTPUT } })),
     async execute(args) {
-      const input = asObject(args, 'list_agents 参数')
+      const input = asObject(args, 'society_list_agents 参数')
       const task = await deps.tasks.read(requireText(input.taskId, 'taskId', 64))
       const [bindings, roles] = await Promise.all([deps.agents.listByTask(task.id), deps.roles.list()])
       const nameOf = new Map(roles.map((role) => [role.id, role.name]))

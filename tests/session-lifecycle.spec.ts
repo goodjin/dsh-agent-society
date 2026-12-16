@@ -1,20 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { createSessionLifecycle } from '../src/society/session-lifecycle.ts'
-import { FakeSubagents } from './helpers/harness.ts'
+import { createSessionLifecycle, type StartActivationInput } from '../src/society/session-lifecycle.ts'
+import { FakeSubagents, type StartSpec } from './helpers/harness.ts'
 
 function lifecycle(host: FakeSubagents | undefined) {
   return createSessionLifecycle({ subagents: () => host })
 }
 
 describe('SessionLifecycle', () => {
-  it('启动：childId 顶层透传，spawn 后端，单个文本块，结果回 parent', async () => {
+  it('启动：label 与 childId 顶层透传，spawn 后端，单个文本块，结果回 parent', async () => {
     const host = new FakeSubagents()
     const signal = new AbortController().signal
     const result = await lifecycle(host).startActivation({
       parent: { id: 'parent' },
       prompt: '开工',
       childId: 't1-coder-1',
+      label: '编码员·t1',
       signal,
     })
 
@@ -22,6 +23,7 @@ describe('SessionLifecycle', () => {
     expect(host.activations).toEqual([
       {
         provider: 'spawn',
+        label: '编码员·t1',
         parent: { id: 'parent' },
         prompt: [{ type: 'text', text: '开工' }],
         childId: 't1-coder-1',
@@ -31,9 +33,26 @@ describe('SessionLifecycle', () => {
     ])
   })
 
+  it('label 不是字符串：碰宿主之前就报 INVALID_INPUT', async () => {
+    const host = new FakeSubagents()
+    // 绕过类型故意漏传 label：真实宿主上这会让启动必失败（写子会话档案时抛错）。
+    const missing = { parent: {}, prompt: 'p', childId: 'c' } as unknown as StartActivationInput
+    await expect(lifecycle(host).startActivation(missing)).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    await expect(
+      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c', label: ' ' }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    expect(host.activations).toEqual([])
+  })
+
+  it('假宿主自己把关：label 缺失时像真实宿主一样抛错', async () => {
+    const host = new FakeSubagents()
+    const spec = { provider: 'spawn', parent: {}, prompt: [{ type: 'text', text: 'p' }], childId: 'c', delivery: 'parent' }
+    await expect(host.startActivation(spec as unknown as StartSpec)).rejects.toThrow('non-JSON-serializable')
+  })
+
   it('宿主不可用：明确报 HOST_UNAVAILABLE', async () => {
     await expect(
-      lifecycle(undefined).startActivation({ parent: {}, prompt: 'p', childId: 'c' }),
+      lifecycle(undefined).startActivation({ parent: {}, prompt: 'p', childId: 'c', label: 'l' }),
     ).rejects.toMatchObject({ code: 'HOST_UNAVAILABLE' })
     await expect(lifecycle(undefined).sendMessage({ sender: {}, childId: 'c', content: 'x' })).rejects.toMatchObject({
       code: 'HOST_UNAVAILABLE',
@@ -44,7 +63,7 @@ describe('SessionLifecycle', () => {
     const host = new FakeSubagents()
     host.startError = new Error('DUPLICATE_CHILD')
     await expect(
-      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c' }),
+      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c', label: 'l' }),
     ).rejects.toMatchObject({ code: 'HOST_ERROR', cause: host.startError })
   })
 
@@ -52,7 +71,7 @@ describe('SessionLifecycle', () => {
     const host = new FakeSubagents()
     host.echoChildId = () => '另一个会话'
     await expect(
-      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c' }),
+      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c', label: 'l' }),
     ).rejects.toMatchObject({ code: 'HOST_ERROR' })
   })
 
@@ -62,7 +81,7 @@ describe('SessionLifecycle', () => {
     host.resultFactory = () => Promise.reject(new Error('子会话崩了'))
 
     await expect(
-      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c' }),
+      lifecycle(host).startActivation({ parent: {}, prompt: 'p', childId: 'c', label: 'l' }),
     ).resolves.toEqual({ childId: 'c' })
     await new Promise((resolve) => setImmediate(resolve))
 

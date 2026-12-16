@@ -8,20 +8,27 @@
  * 后续任何人想「顺手把职责塞进系统提示词」，请先读这一段：不要加回去。
  *
  * 宿主契约（0.3.0-rc.2 实测）：
- *   ctx.subagents.startActivation({ provider:'spawn', parent, prompt:[{type:'text',text}],
+ *   ctx.subagents.startActivation({ provider:'spawn', label, parent, prompt:[{type:'text',text}],
  *     childId, maxDepth?, agentOptions?, signal, delivery:'parent' }) → { childId, result? }
  *   ctx.subagents.sendMessage(sender, childId, [{type:'text',text}], { signal }) → messageId
+ *
+ * 【label 必传】宿主给 continuable 子会话记 `subagent/descriptor` 档案时，label 必须是字符串：
+ *   缺了或不是字符串，档案数据不可 JSON 序列化，startActivation 直接抛
+ *   「session event "subagent/descriptor" carries non-JSON-serializable data」，成员永远起不来。
+ *   （M1 实机验收踩过；单测的假宿主也要校验这个字段，见 tests/helpers/harness.ts。）
  *
  * 宿主服务用取用器形式传入：调用时才取，宿主服务晚到也能用；取不到就明确拒绝。
  */
 
-import { messageOf } from './fs.ts'
+import { messageOf, requireText } from './fs.ts'
 import { SocietyError } from './types.ts'
 
 /** 宿主子代理服务的窄面（只声明我们用到的两个方法）。 */
 export interface SubagentsFace {
   startActivation(spec: {
     provider: 'spawn'
+    /** 子会话的短标签，宿主写进子会话档案（必须是字符串）。 */
+    label: string
     parent: unknown
     prompt: Array<{ type: 'text'; text: string }>
     childId: string
@@ -43,6 +50,8 @@ export interface StartActivationInput {
   parent: unknown
   /** 拼好的启动 prompt（公共段 + 个体段）。 */
   prompt: string
+  /** 子会话短标签（`角色名·任务 ID`），随启动请求顶层传给宿主。 */
+  label: string
   /** 预分配好的 childId：顶层传，宿主另有 DUPLICATE_CHILD 兜底。 */
   childId: string
   /** 透传项：M1 工具不设置，保留给后续里程碑。 */
@@ -79,11 +88,14 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
 
   return {
     async startActivation(input) {
+      // 先守住输入边界：label 不是字符串时宿主会在写档案那一步炸，这里直接拒绝，不碰宿主。
+      const label = requireText(input.label, 'label', 200)
       const host = requireHost()
       let receipt: { childId: string; result?: Promise<unknown> }
       try {
         receipt = await host.startActivation({
           provider: 'spawn',
+          label,
           parent: input.parent,
           prompt: [{ type: 'text', text: input.prompt }],
           childId: input.childId,

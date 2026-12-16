@@ -42,6 +42,10 @@ export class FakeSubagents implements SubagentsFace {
 
   async startActivation(spec: StartSpec): Promise<{ childId: string; result?: Promise<unknown> }> {
     this.activations.push(spec)
+    // 照真实宿主把关：continuable 子会话的档案要求 label 是字符串，缺了宿主就抛这条错。
+    if (typeof spec.label !== 'string' || spec.label === '') {
+      throw new Error('session event "subagent/descriptor" carries non-JSON-serializable data')
+    }
     await this.onStart(spec)
     if (this.startError !== undefined) throw this.startError
     const result = this.resultFactory?.()

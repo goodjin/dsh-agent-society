@@ -3560,11 +3560,13 @@ function createSessionLifecycle(deps) {
 	};
 	return {
 		async startActivation(input) {
+			const label = requireText(input.label, "label", 200);
 			const host = requireHost();
 			let receipt;
 			try {
 				receipt = await host.startActivation({
 					provider: "spawn",
+					label,
 					parent: input.parent,
 					prompt: [{
 						type: "text",

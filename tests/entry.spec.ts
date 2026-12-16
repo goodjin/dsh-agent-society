@@ -82,6 +82,7 @@ describe('三行入口', () => {
       agentSociety: service,
     })
     expect(registered.map((tool) => tool.name)).toHaveLength(8)
+    expect(registered.every((tool) => tool.name.startsWith('society_'))).toBe(true)
 
     const host = new FakeSubagents()
     service.lifecycle = service.lifecycle
@@ -91,29 +92,29 @@ describe('三行入口', () => {
       return tool.execute(args, { agent: { id: 'parent-session' } })
     }
 
-    const task = (await call('create_task', { title: '实现登录接口', goal: '可用' })) as { taskId: string }
-    const role = (await call('create_role', { name: '编码员', description: '写代码', promptBody: '按规格实现。' })) as {
+    const task = (await call('society_create_task', { title: '实现登录接口', goal: '可用' })) as { taskId: string }
+    const role = (await call('society_create_role', { name: '编码员', description: '写代码', promptBody: '按规格实现。' })) as {
       roleId: string
     }
     // 根服务的 subagents 取用器此刻还拿不到宿主：create_agent 必须明确报 HOST_UNAVAILABLE。
-    await expect(call('create_agent', { taskId: task.taskId, roleId: role.roleId })).rejects.toMatchObject({
+    await expect(call('society_create_agent', { taskId: task.taskId, roleId: role.roleId })).rejects.toMatchObject({
       code: 'HOST_UNAVAILABLE',
     })
     // 宿主子代理服务在根服务之后才出现（ctx.get 现取兜底）。
     ;(ctx as { get?: (name: string) => unknown }).get = (name) => (name === 'subagents' ? host : undefined)
 
-    const agent = (await call('create_agent', { taskId: task.taskId, roleId: role.roleId })) as {
+    const agent = (await call('society_create_agent', { taskId: task.taskId, roleId: role.roleId })) as {
       childId: string
       phase: string
     }
     expect(agent.phase).toBe('active')
     expect(host.activations).toHaveLength(1)
 
-    const sent = (await call('send_message', { agentId: agent.childId, content: '继续' })) as { messageId: string }
+    const sent = (await call('society_send_message', { agentId: agent.childId, content: '继续' })) as { messageId: string }
     expect(sent.messageId).toBe('msg-1')
     expect(host.messages[0]!.content).toContain('你的职责：编码员')
 
-    const listed = (await call('list_agents', { taskId: task.taskId })) as { agents: unknown[] }
+    const listed = (await call('society_list_agents', { taskId: task.taskId })) as { agents: unknown[] }
     expect(listed.agents).toHaveLength(1)
 
     disposeTools()

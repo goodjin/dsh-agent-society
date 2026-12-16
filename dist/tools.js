@@ -1059,15 +1059,15 @@ const BINDING_OUTPUT = objectSchema({
 function buildSocietyTools(deps) {
 	return [
 		{
-			name: "create_task",
-			description: "新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 create_agent / list_agents 都用它。",
+			name: "society_create_task",
+			description: "新建一个 Agent Society 任务：落盘任务记录并建工作区目录。返回 taskId，后续 society_create_agent / society_list_agents 都用它。",
 			parameters: objectSchema({
 				title: STRING("任务标题（单行）"),
 				goal: STRING("任务目标：这次要达成什么、怎么算完成")
 			}, ["title", "goal"]),
 			output: jsonOutput(TASK_OUTPUT),
 			async execute(args) {
-				const input = asObject(args, "create_task 参数");
+				const input = asObject(args, "society_create_task 参数");
 				const task = await deps.tasks.create({
 					title: requireText(input.title, "title", 200),
 					goal: requireText(input.goal, "goal", 2e4)
@@ -1084,7 +1084,7 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "close_task",
+			name: "society_close_task",
 			description: "关闭任务（幂等）。任务关闭后不能再创建成员，也不能再给它的成员发消息。",
 			parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
 			output: jsonOutput(objectSchema({
@@ -1095,7 +1095,7 @@ function buildSocietyTools(deps) {
 				}
 			})),
 			async execute(args) {
-				const input = asObject(args, "close_task 参数");
+				const input = asObject(args, "society_close_task 参数");
 				const task = await deps.tasks.close(requireText(input.taskId, "taskId", 64));
 				return {
 					taskId: task.id,
@@ -1104,7 +1104,7 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "create_role",
+			name: "society_create_role",
 			description: "新建一个角色：名称全局唯一。description 是一句话摘要，promptBody 是职责正文（会作为成员个体段注入给该角色的每个成员）。",
 			parameters: objectSchema({
 				name: STRING("角色名称（唯一）"),
@@ -1117,7 +1117,7 @@ function buildSocietyTools(deps) {
 			]),
 			output: jsonOutput(ROLE_OUTPUT),
 			async execute(args) {
-				const input = asObject(args, "create_role 参数");
+				const input = asObject(args, "society_create_role 参数");
 				const role = await deps.roles.create({
 					name: requireText(input.name, "name", 64),
 					description: requireText(input.description, "description", 500),
@@ -1131,7 +1131,7 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "delete_role",
+			name: "society_delete_role",
 			description: "按 roleId 删除角色。仍被未关闭任务的成员使用的角色不能删除（先关任务或不再使用）。",
 			parameters: objectSchema({ roleId: STRING("角色 ID") }, ["roleId"]),
 			output: jsonOutput(objectSchema({
@@ -1139,7 +1139,7 @@ function buildSocietyTools(deps) {
 				deleted: { type: "boolean" }
 			})),
 			async execute(args) {
-				const input = asObject(args, "delete_role 参数");
+				const input = asObject(args, "society_delete_role 参数");
 				const role = await deps.roles.read(requireText(input.roleId, "roleId", 128));
 				const bindings = (await deps.agents.listAll()).filter((binding) => binding.roleId === role.id);
 				const openTasks = /* @__PURE__ */ new Set();
@@ -1156,7 +1156,7 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "list_roles",
+			name: "society_list_roles",
 			description: "列出全部角色（roleId、名称、摘要）。",
 			parameters: objectSchema({}),
 			output: jsonOutput(objectSchema({ roles: {
@@ -1164,7 +1164,7 @@ function buildSocietyTools(deps) {
 				items: ROLE_OUTPUT
 			} })),
 			async execute(args) {
-				asObject(args, "list_roles 参数");
+				asObject(args, "society_list_roles 参数");
 				return { roles: (await deps.roles.list()).map((role) => ({
 					roleId: role.id,
 					name: role.name,
@@ -1173,11 +1173,11 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "create_agent",
+			name: "society_create_agent",
 			description: "给任务创建一个成员会话（spawn 模式）：预分配 childId、先落盘绑定、再启动会话。briefing 是给这个成员的一次性交办，可省略。返回 childId。",
 			parameters: objectSchema({
 				taskId: STRING("任务 ID"),
-				roleId: STRING("角色 ID（用 list_roles 查）"),
+				roleId: STRING("角色 ID（用 society_list_roles 查）"),
 				briefing: STRING("给这个成员的一次性交办（可选）")
 			}, ["taskId", "roleId"]),
 			output: jsonOutput({
@@ -1192,7 +1192,7 @@ function buildSocietyTools(deps) {
 				}
 			}),
 			async execute(args, exec) {
-				const input = asObject(args, "create_agent 参数");
+				const input = asObject(args, "society_create_agent 参数");
 				const taskId = requireText(input.taskId, "taskId", 64);
 				const roleId = requireText(input.roleId, "roleId", 128);
 				const briefing = optionalText(input.briefing, "briefing", 2e4);
@@ -1212,6 +1212,7 @@ function buildSocietyTools(deps) {
 						parent,
 						prompt,
 						childId: binding.childId,
+						label: `${role.name}·${task.id}`,
 						signal
 					});
 					let phase = "active";
@@ -1243,10 +1244,10 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "send_message",
+			name: "society_send_message",
 			description: "给已有成员会话续投一条消息。消息末尾自动附一行「任务上下文 + 职责要点」，防止成员压缩后忘了自己的职责。",
 			parameters: objectSchema({
-				agentId: STRING("成员会话 ID（create_agent 返回的 childId）"),
+				agentId: STRING("成员会话 ID（society_create_agent 返回的 childId）"),
 				content: STRING("消息内容")
 			}, ["agentId", "content"]),
 			output: jsonOutput(objectSchema({
@@ -1254,7 +1255,7 @@ function buildSocietyTools(deps) {
 				messageId: STRING("宿主返回的消息 ID")
 			})),
 			async execute(args, exec) {
-				const input = asObject(args, "send_message 参数");
+				const input = asObject(args, "society_send_message 参数");
 				const agentId = requireText(input.agentId, "agentId", 160);
 				const content = requireText(input.content, "content", 1e5);
 				const binding = await deps.agents.get(agentId);
@@ -1276,7 +1277,7 @@ function buildSocietyTools(deps) {
 			}
 		},
 		{
-			name: "list_agents",
+			name: "society_list_agents",
 			description: "列出任务下的成员（childId、角色、阶段、序号）。",
 			parameters: objectSchema({ taskId: STRING("任务 ID") }, ["taskId"]),
 			output: jsonOutput(objectSchema({
@@ -1287,7 +1288,7 @@ function buildSocietyTools(deps) {
 				}
 			})),
 			async execute(args) {
-				const input = asObject(args, "list_agents 参数");
+				const input = asObject(args, "society_list_agents 参数");
 				const task = await deps.tasks.read(requireText(input.taskId, "taskId", 64));
 				const [bindings, roles] = await Promise.all([deps.agents.listByTask(task.id), deps.roles.list()]);
 				const nameOf = new Map(roles.map((role) => [role.id, role.name]));
