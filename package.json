@@ -1,7 +1,7 @@
 {
   "name": "@goodjin2/dsh-agent-society",
   "version": "0.1.0",
-  "description": "DSH Agent Society：任务 → 角色 → 成员会话的编排插件（M1 宿主侧最小闭环）",
+  "description": "DSH Agent Society：预设驱动的自治团队底座（自由工作空间 + 内联角色快照成员 + 四条 society_* 统一工具）",
   "type": "module",
   "main": "./dist/entry.js",
   "types": "./src/entry.ts",
@@ -23,8 +23,7 @@
   "files": [
     "src",
     "dist",
-    "cordis.patch.yml",
-    "root-preset.md"
+    "cordis.patch.yml"
   ],
   "scripts": {
     "build": "tsdown",

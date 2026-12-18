@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 
 //#region node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
@@ -3014,1080 +3014,6 @@ function requireText(value, field, max) {
 }
 
 //#endregion
-//#region src/society/prompt.ts
-/**
-* prompt 装配（纯函数，不碰文件系统）。
-*
-* 缓存友好的关键是分两段：
-*  - 公共段：同一任务的全部成员逐字节一致（任务说明 + 协作规则 + 领域宪章 + 上下文模板），
-*    放在最前面，让同一任务的成员共享同一段 prompt 前缀；
-*  - 个体段：每个成员不同（角色职责 + 本次交办），放在最后。
-*
-* 公共段里禁止出现任何「每个成员不同」或「每次渲染不同」的内容：
-* 时间戳、childId、序号、创建者会话 id 都不许进。
-*/
-/** 协作规则摘要：成员在任务里怎么配合。 */
-const COLLABORATION_RULES = [
-	"- 你只做自己职责内的事。需要别人做时，把需求说清楚交给派你的一方，不要替别人做决定。",
-	"- 产物写进任务说明里的工作区目录；不要改任务目录里的记录文件。",
-	"- 汇报先说结论，再说依据：做了什么、证据在哪、哪些没验证。卡住就报卡点，不空转。"
-].join("\n");
-/** 领域宪章（M1 占位常量）：Agent Society 的基本约定。 */
-const DOMAIN_CHARTER = ["本任务由 Agent Society 编排：一个任务由若干角色组成，每个成员是一个独立会话。", "成员各守职责，结论要可核对；不确定就说不确定，不把猜测写成事实。"].join("\n");
-/**
-* 看板摘要：BOARD.md 四个固定栏目里填了内容的那些（还是占位文字的栏目不列）。帖子不进摘要。
-* 一个栏目都没填时返回 undefined，公共段里就不出这一节。
-*/
-function renderBoardSummary(sections, placeholders = BOARD_PLACEHOLDERS) {
-	const filled = sections.filter((section) => section.content.trim() !== "" && !placeholders.includes(section.content.trim()));
-	if (filled.length === 0) return void 0;
-	return filled.map((section) => `- ${section.title}：${section.content.trim()}`).join("\n");
-}
-/** BOARD.md 四个栏目没填时的占位文字（与 board-doc.ts 的 BOARD_SECTIONS.empty 一致）。 */
-const BOARD_PLACEHOLDERS = ["（待填写）", "（暂无）"];
-/**
-* 渲染公共段。template 是 context-template.md 全文（没有则传 undefined）；
-* boardSummary 是 renderBoardSummary 的结果（没有则传 undefined）。
-* 只做首尾空行裁剪，不改写内容。
-*/
-function renderSharedContext(task, template, boardSummary) {
-	const lines = [
-		"# 任务说明",
-		`- 任务 ID：${task.id}`,
-		`- 标题：${task.title}`,
-		`- 目标：${task.goal}`,
-		`- 工作区：${task.workspace}`,
-		"",
-		"## 协作规则",
-		COLLABORATION_RULES,
-		"",
-		"## 领域宪章",
-		DOMAIN_CHARTER
-	];
-	const trimmed = template?.replace(/^\n+/, "").replace(/\n+$/, "");
-	if (trimmed !== void 0 && trimmed.trim() !== "") lines.push("", "## 任务上下文", trimmed);
-	if (boardSummary !== void 0 && boardSummary.trim() !== "") lines.push("", "## 看板摘要（root 填写的目标 / 决策 / 分工 / 规则；帖子要用 society_board_read 看）", boardSummary);
-	return lines.join("\n");
-}
-
-//#endregion
-//#region src/society/task-ledger.ts
-const TASKS_DIR$2 = "tasks";
-const TASK_FILE = "task.json";
-const TEMPLATE_FILE = "context-template.md";
-const WORKSPACE_DIR = "workspace";
-const TITLE_MAX$1 = 200;
-const GOAL_MAX = 2e4;
-/** 任务 id 只允许字母数字与连字符（我们生成的是 uuid），挡住路径穿越。 */
-const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
-function isTaskId(value) {
-	return TASK_ID_PATTERN.test(value);
-}
-function requireTaskId$2(value) {
-	if (typeof value !== "string" || !TASK_ID_PATTERN.test(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
-	return value;
-}
-/** 任务记录里的产物 ID：只要是「字母数字与连字符」的安全串，格式由 ArtifactStore 负责。 */
-const ARTIFACT_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9-]{0,80}$/;
-function parseTask(path, value) {
-	const record = value ?? {};
-	const rootOk = record.rootSessionId === void 0 || typeof record.rootSessionId === "string" && record.rootSessionId !== "";
-	const artifactsOk = record.artifacts === void 0 || Array.isArray(record.artifacts) && record.artifacts.every((id) => typeof id === "string" && id !== "");
-	if (!(record !== null && typeof record === "object" && typeof record.id === "string" && isTaskId(record.id) && typeof record.title === "string" && typeof record.goal === "string" && (record.status === "open" || record.status === "closed") && typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && typeof record.contextVersion === "number" && Number.isInteger(record.contextVersion) && record.contextVersion >= 1 && typeof record.workspace === "string" && rootOk && artifactsOk)) throw new SocietyError("CORRUPT_RECORD", `任务记录字段不完整或类型不对: ${path}`);
-	return {
-		id: record.id,
-		title: record.title,
-		goal: record.goal,
-		status: record.status,
-		createdAt: record.createdAt,
-		contextVersion: record.contextVersion,
-		workspace: record.workspace,
-		...record.rootSessionId === void 0 ? {} : { rootSessionId: record.rootSessionId },
-		artifacts: record.artifacts === void 0 ? [] : [...record.artifacts]
-	};
-}
-function createTaskLedger(dataDir, deps = {}) {
-	const fs = deps.fs ?? nodeFs();
-	const now = deps.now ?? (() => Date.now());
-	const uuid = deps.uuid ?? (() => randomUUID());
-	const enqueue = deps.queue ?? createWriteQueue();
-	const tasksDir = join(dataDir, TASKS_DIR$2);
-	const taskDir = (id) => join(tasksDir, id);
-	const taskPath = (id) => join(taskDir(id), TASK_FILE);
-	const templatePath = (id) => join(taskDir(id), TEMPLATE_FILE);
-	const workspacePath = (id) => join(taskDir(id), WORKSPACE_DIR);
-	/** `${taskId}@${contextVersion}` → 公共段文本。 */
-	const snapshots = /* @__PURE__ */ new Map();
-	const warned = /* @__PURE__ */ new Set();
-	const writeTask = (task) => atomicWrite(fs, taskPath(task.id), `${JSON.stringify(task, null, 2)}\n`);
-	const readTask = async (taskId) => {
-		const id = requireTaskId$2(taskId);
-		const path = taskPath(id);
-		let text;
-		try {
-			text = await fs.readFile(path);
-		} catch (error) {
-			if (isEnoent(error)) throw new SocietyError("NOT_FOUND", `任务不存在: ${id}`);
-			throw new SocietyError("IO_ERROR", `读取失败: ${path}`, { cause: error });
-		}
-		let parsed;
-		try {
-			parsed = JSON.parse(text);
-		} catch (error) {
-			throw new SocietyError("CORRUPT_RECORD", `任务记录不是合法 JSON: ${path}`, { cause: error });
-		}
-		return parseTask(path, parsed);
-	};
-	const readTemplate = async (taskId) => {
-		const id = requireTaskId$2(taskId);
-		try {
-			return await fs.readFile(templatePath(id));
-		} catch (error) {
-			if (isEnoent(error)) return void 0;
-			throw new SocietyError("IO_ERROR", `读取失败: ${templatePath(id)}`, { cause: error });
-		}
-	};
-	return {
-		async create(input) {
-			const title = requireText(input.title, "title", TITLE_MAX$1).replace(/\s+/g, " ");
-			const goal = requireText(input.goal, "goal", GOAL_MAX);
-			const rootSessionId = requireText(input.rootSessionId, "rootSessionId", 160);
-			const id = uuid();
-			if (!isTaskId(id)) throw new SocietyError("INVALID_INPUT", `生成的任务 ID 不合法: ${id}`);
-			const task = {
-				id,
-				title,
-				goal,
-				status: "open",
-				createdAt: now(),
-				contextVersion: 1,
-				workspace: workspacePath(id),
-				rootSessionId,
-				artifacts: []
-			};
-			await fs.mkdirp(task.workspace);
-			await writeTask(task);
-			return task;
-		},
-		read: readTask,
-		async list() {
-			let names;
-			try {
-				names = await fs.readdir(tasksDir);
-			} catch (error) {
-				if (isEnoent(error)) return [];
-				throw new SocietyError("IO_ERROR", `读取失败: ${tasksDir}`, { cause: error });
-			}
-			const tasks = [];
-			for (const name$1 of names) {
-				if (!isTaskId(name$1)) continue;
-				try {
-					tasks.push(await readTask(name$1));
-				} catch (error) {
-					if (error instanceof SocietyError && error.code === "NOT_FOUND") continue;
-					if (!warned.has(name$1)) {
-						warned.add(name$1);
-						console.warn(`[dsh-agent-society] 跳过读不出来的任务 ${name$1}: ${error instanceof Error ? error.message : String(error)}`);
-					}
-				}
-			}
-			tasks.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-			return tasks;
-		},
-		async close(taskId) {
-			return enqueue(async () => {
-				const task = await readTask(taskId);
-				if (task.status === "closed") return task;
-				const closed = {
-					...task,
-					status: "closed"
-				};
-				await writeTask(closed);
-				return closed;
-			});
-		},
-		readContextTemplate: readTemplate,
-		async writeContextTemplate(taskId, content, guard) {
-			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
-			return enqueue(async () => {
-				const task = await readTask(taskId);
-				await guard?.(task);
-				if (await readTemplate(task.id) === content) return task;
-				await atomicWrite(fs, templatePath(task.id), content);
-				const bumped = {
-					...task,
-					contextVersion: task.contextVersion + 1
-				};
-				await writeTask(bumped);
-				return bumped;
-			});
-		},
-		async attachArtifact(taskId, artifactId) {
-			const id = requireTaskId$2(taskId);
-			const artifact = requireText(artifactId, "artifactId", 81);
-			if (!ARTIFACT_ID_SAFE.test(artifact)) throw new SocietyError("INVALID_INPUT", `非法产物 ID: ${artifact}`);
-			return enqueue(async () => {
-				const task = await readTask(id);
-				if (task.artifacts.includes(artifact)) return task;
-				const next = {
-					...task,
-					artifacts: [...task.artifacts, artifact]
-				};
-				await writeTask(next);
-				return next;
-			});
-		},
-		async bumpContextVersion(taskId) {
-			return enqueue(async () => {
-				const task = await readTask(taskId);
-				const bumped = {
-					...task,
-					contextVersion: task.contextVersion + 1
-				};
-				await writeTask(bumped);
-				return bumped;
-			});
-		},
-		async sharedContext(taskId) {
-			const task = await readTask(taskId);
-			const key = `${task.id}@${task.contextVersion}`;
-			const cached = snapshots.get(key);
-			if (cached !== void 0) return {
-				contextVersion: task.contextVersion,
-				text: cached
-			};
-			const boardSections$1 = deps.board === void 0 ? [] : await deps.board.readSections(task.id);
-			const text = renderSharedContext(task, await readTemplate(task.id), renderBoardSummary(boardSections$1));
-			snapshots.set(key, text);
-			return {
-				contextVersion: task.contextVersion,
-				text
-			};
-		}
-	};
-}
-
-//#endregion
-//#region src/society/agent-registry.ts
-const INDEX_FILE = "agents-index.json";
-const SHARD_FILE = "agents.json";
-/** childId 里的任务短前缀：去掉连字符取前 8 位。 */
-function taskShortId(taskId) {
-	return taskId.replace(/-/g, "").slice(0, 8).toLowerCase();
-}
-/** childId 格式：t<任务短前缀>-<roleId>-<序号>。 */
-function formatChildId(taskId, roleId, seq) {
-	return `t${taskShortId(taskId)}-${roleId}-${seq}`;
-}
-const ROLE_ID_PATTERN = /^[\p{L}\p{N}_-]{1,64}$/u;
-const CHILD_ID_PATTERN = /^[\p{L}\p{N}_-]{1,160}$/u;
-const SESSION_ID_MAX = 160;
-function parseBinding(path, value) {
-	const row = value;
-	const optionalString = (field) => row?.[field] === void 0 || typeof row[field] === "string" && row[field] !== "";
-	if (!(row !== null && typeof row === "object" && typeof row.childId === "string" && CHILD_ID_PATTERN.test(row.childId) && typeof row.taskId === "string" && typeof row.roleId === "string" && (row.phase === "reserved" || row.phase === "active") && typeof row.seq === "number" && Number.isInteger(row.seq) && row.seq >= 1 && typeof row.createdAt === "number" && Number.isFinite(row.createdAt) && optionalString("parentChildId") && optionalString("sourceAgentId"))) throw new SocietyError("CORRUPT_RECORD", `成员绑定字段不完整或类型不对: ${path}`);
-	const binding = {
-		childId: row.childId,
-		taskId: row.taskId,
-		roleId: row.roleId,
-		phase: row.phase,
-		seq: row.seq,
-		createdAt: row.createdAt
-	};
-	if (typeof row.parentChildId === "string") binding.parentChildId = row.parentChildId;
-	if (typeof row.sourceAgentId === "string") binding.sourceAgentId = row.sourceAgentId;
-	return binding;
-}
-function parseAgents(path, value) {
-	const raw = value?.agents;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `成员登记缺 agents 对象: ${path}`);
-	const agents = {};
-	for (const [key, row] of Object.entries(raw)) {
-		const binding = parseBinding(path, row);
-		if (binding.childId !== key) throw new SocietyError("CORRUPT_RECORD", `成员登记的键与 childId 不一致: ${path}`);
-		agents[key] = binding;
-	}
-	return agents;
-}
-function parseSequences(path, value) {
-	const raw = value?.sequences;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `成员登记缺 sequences 对象: ${path}`);
-	const sequences = {};
-	for (const [roleId, seq] of Object.entries(raw)) {
-		if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) throw new SocietyError("CORRUPT_RECORD", `成员序号不是非负整数: ${path}`);
-		sequences[roleId] = seq;
-	}
-	return sequences;
-}
-function sortBindings(rows) {
-	return rows.sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq || (a.childId < b.childId ? -1 : a.childId > b.childId ? 1 : 0));
-}
-function createAgentRegistry(dataDir, deps = {}) {
-	const fs = deps.fs ?? nodeFs();
-	const now = deps.now ?? (() => Date.now());
-	const enqueue = deps.queue ?? createWriteQueue();
-	const indexPath = join(dataDir, INDEX_FILE);
-	const shardPath = (taskId) => join(dataDir, "tasks", taskId, SHARD_FILE);
-	const readIndex = async () => {
-		const parsed = await readJsonFile(fs, indexPath, "成员索引");
-		if (parsed === void 0) return { agents: {} };
-		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SocietyError("CORRUPT_RECORD", `成员索引不是对象: ${indexPath}`);
-		return { agents: parseAgents(indexPath, parsed) };
-	};
-	const readShard = async (taskId) => {
-		const path = shardPath(taskId);
-		const parsed = await readJsonFile(fs, path, "任务成员登记");
-		if (parsed === void 0) return {
-			sequences: {},
-			agents: {}
-		};
-		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SocietyError("CORRUPT_RECORD", `任务成员登记不是对象: ${path}`);
-		return {
-			sequences: parseSequences(path, parsed),
-			agents: parseAgents(path, parsed)
-		};
-	};
-	const writeIndex = (index) => atomicWrite(fs, indexPath, `${JSON.stringify(index, null, 2)}\n`);
-	const writeShard = (taskId, shard) => atomicWrite(fs, shardPath(taskId), `${JSON.stringify(shard, null, 2)}\n`);
-	return {
-		async reserve(input, guard) {
-			if (typeof input.taskId !== "string" || !isTaskId(input.taskId)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(input.taskId)}`);
-			if (typeof input.roleId !== "string" || !ROLE_ID_PATTERN.test(input.roleId)) throw new SocietyError("INVALID_INPUT", `非法角色 ID: ${String(input.roleId)}`);
-			const { taskId, roleId } = input;
-			const optionalSessionId = (value, field) => {
-				if (value === void 0) return void 0;
-				if (typeof value !== "string" || value === "" || value.length > SESSION_ID_MAX) throw new SocietyError("INVALID_INPUT", `${field} 必须是不超过 ${SESSION_ID_MAX} 个字符的非空字符串`);
-				return value;
-			};
-			const parentChildId = optionalSessionId(input.parentChildId, "parentChildId");
-			const sourceAgentId = optionalSessionId(input.sourceAgentId, "sourceAgentId");
-			return enqueue(async () => {
-				await guard?.();
-				const index = await readIndex();
-				const shard = await readShard(taskId);
-				let seq = (shard.sequences[roleId] ?? 0) + 1;
-				let childId = formatChildId(taskId, roleId, seq);
-				while (index.agents[childId] !== void 0 || shard.agents[childId] !== void 0) {
-					seq += 1;
-					childId = formatChildId(taskId, roleId, seq);
-				}
-				const binding = {
-					childId,
-					taskId,
-					roleId,
-					phase: "reserved",
-					seq,
-					createdAt: now()
-				};
-				if (parentChildId !== void 0) binding.parentChildId = parentChildId;
-				if (sourceAgentId !== void 0) binding.sourceAgentId = sourceAgentId;
-				shard.sequences[roleId] = seq;
-				shard.agents[childId] = binding;
-				index.agents[childId] = binding;
-				await writeShard(taskId, shard);
-				try {
-					await writeIndex(index);
-				} catch (error) {
-					delete shard.agents[childId];
-					await writeShard(taskId, shard).catch(() => void 0);
-					throw error;
-				}
-				return binding;
-			});
-		},
-		async markStarted(childId) {
-			if (typeof childId !== "string" || childId === "") throw new SocietyError("INVALID_INPUT", "childId 不能为空");
-			return enqueue(async () => {
-				const index = await readIndex();
-				const row = index.agents[childId];
-				if (row === void 0) throw new SocietyError("NOT_FOUND", `成员不存在: ${childId}`);
-				const shard = await readShard(row.taskId);
-				const started = {
-					...row,
-					phase: "active"
-				};
-				shard.agents[childId] = started;
-				index.agents[childId] = started;
-				await writeShard(row.taskId, shard);
-				await writeIndex(index);
-				return started;
-			});
-		},
-		async release(childId) {
-			if (typeof childId !== "string" || childId === "") throw new SocietyError("INVALID_INPUT", "childId 不能为空");
-			return enqueue(async () => {
-				const index = await readIndex();
-				const row = index.agents[childId];
-				if (row === void 0) return false;
-				if (row.phase !== "reserved") throw new SocietyError("CONFLICT", `成员已启动，不能按预留撤销: ${childId}`);
-				delete index.agents[childId];
-				const shard = await readShard(row.taskId);
-				delete shard.agents[childId];
-				await writeShard(row.taskId, shard);
-				await writeIndex(index);
-				return true;
-			});
-		},
-		async get(childId) {
-			if (typeof childId !== "string" || childId === "") return void 0;
-			return (await readIndex()).agents[childId];
-		},
-		async listByTask(taskId) {
-			if (typeof taskId !== "string" || !isTaskId(taskId)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(taskId)}`);
-			const [index, shard] = await Promise.all([readIndex(), readShard(taskId)]);
-			const rows = /* @__PURE__ */ new Map();
-			for (const childId of Object.keys(shard.agents)) {
-				const live = index.agents[childId];
-				if (live !== void 0) rows.set(childId, live);
-			}
-			for (const row of Object.values(index.agents)) if (row.taskId === taskId && !rows.has(row.childId)) rows.set(row.childId, row);
-			return sortBindings([...rows.values()]);
-		},
-		async listAll() {
-			return sortBindings(Object.values((await readIndex()).agents));
-		}
-	};
-}
-
-//#endregion
-//#region src/society/artifact-store.ts
-const TASKS_DIR$1 = "tasks";
-const ARTIFACTS_DIR = "artifacts";
-const RECORD_SUFFIX = ".json";
-const NAME_MAX$1 = 200;
-const CATEGORY_MAX$1 = 64;
-const SUMMARY_MAX = 2e3;
-const PATH_MAX = 2e3;
-const DERIVED_FROM_MAX = 200;
-const COMMENT_MAX = 2e3;
-const AGENT_ID_MAX = 160;
-const SEQ_MAX$1 = 999999999;
-/** 产物 ID：<taskId>-a<seq>。taskId 取「最后一个 -a<数字>」之前的部分，挡住路径穿越。 */
-/** 原子写留下的临时文件名：<目标文件名>.tmp-<pid>-<序号>（见 fs.ts 的 atomicWrite）。 */
-const ORPHAN_TEMP_PATTERN = /^(.+)\.tmp-([0-9]+)-([0-9]+)$/;
-const ARTIFACT_ID_PATTERN = /^([A-Za-z0-9][A-Za-z0-9-]{0,63})-a([1-9][0-9]{0,8})$/;
-function parseArtifactId(value) {
-	const match = ARTIFACT_ID_PATTERN.exec(value);
-	if (match === null) return void 0;
-	return {
-		taskId: match[1],
-		seq: Number(match[2])
-	};
-}
-/** 产物当前版本（版本链的最后一个；每次提交新版本都成为当前版本）。 */
-function currentVersionOf(artifact) {
-	return artifact.versions[artifact.versions.length - 1];
-}
-function requireTaskId$1(value) {
-	if (typeof value !== "string" || !isTaskId(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
-	return value;
-}
-function requireArtifactId(taskId, value) {
-	const parsed = typeof value === "string" ? parseArtifactId(value) : void 0;
-	if (parsed === void 0) throw new SocietyError("INVALID_INPUT", `非法产物 ID: ${String(value)}`);
-	if (parsed.taskId !== taskId) throw new SocietyError("INVALID_INPUT", `产物 ${value} 不属于任务 ${taskId}`);
-	return value;
-}
-const isNonEmptyString = (value) => typeof value === "string" && value.trim() !== "";
-function checkReview(value) {
-	if (typeof value !== "object" || value === null) return "不是对象";
-	const review = value;
-	if (!isNonEmptyString(review.reviewer)) return "reviewer 缺失";
-	if (review.verdict !== "approve" && review.verdict !== "request_changes") return "verdict 不合法";
-	if (typeof review.at !== "number" || !Number.isFinite(review.at)) return "at 不合法";
-	if (review.comment !== void 0 && typeof review.comment !== "string") return "comment 不合法";
-}
-function checkVersion(value, expected) {
-	if (typeof value !== "object" || value === null) return "不是对象";
-	const version = value;
-	if (version.version !== expected) return `版本号应为 ${expected}`;
-	if (!isNonEmptyString(version.changeSummary)) return "changeSummary 缺失";
-	if (typeof version.createdAt !== "number" || !Number.isFinite(version.createdAt)) return "createdAt 不合法";
-	if (!isNonEmptyString(version.createdByAgentId)) return "createdByAgentId 缺失";
-	if (!isNonEmptyString(version.contentPath)) return "contentPath 缺失";
-	if (version.derivedFrom !== void 0 && !isNonEmptyString(version.derivedFrom)) return "derivedFrom 不合法";
-	if (version.status !== "draft" && version.status !== "approved" && version.status !== "final") return "status 不合法";
-	if (!Array.isArray(version.reviews)) return "reviews 不合法";
-	for (const [index, review] of version.reviews.entries()) {
-		const reason = checkReview(review);
-		if (reason !== void 0) return `reviews[${index}]: ${reason}`;
-	}
-}
-/** 记录形状不对时返回原因；对就返回 undefined。不判断状态机是否自洽。 */
-function checkArtifact(value, fileId) {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return "不是对象";
-	const artifact = value;
-	const parsedId = typeof artifact.id === "string" ? parseArtifactId(artifact.id) : void 0;
-	if (parsedId === void 0) return "id 不是合法产物 ID";
-	if (artifact.id !== fileId) return `id（${artifact.id}）与文件名不一致`;
-	if (artifact.taskId !== parsedId.taskId) return "taskId 与产物 ID 前缀不一致";
-	if (!isNonEmptyString(artifact.name)) return "name 缺失";
-	if (!isNonEmptyString(artifact.category)) return "category 缺失";
-	if (!isNonEmptyString(artifact.createdByAgentId)) return "createdByAgentId 缺失";
-	if (!Array.isArray(artifact.versions) || artifact.versions.length === 0) return "versions 为空";
-	for (const [index, version] of artifact.versions.entries()) {
-		const reason = checkVersion(version, index + 1);
-		if (reason !== void 0) return `versions[${index}]: ${reason}`;
-	}
-	if (artifact.currentVersion !== currentVersionOf(artifact).version) return "currentVersion 不是最后一个版本";
-}
-function createArtifactStore(dataDir, deps) {
-	const fs = deps.fs ?? nodeFs();
-	const now = deps.now ?? (() => Date.now());
-	const enqueue = deps.queue ?? createWriteQueue();
-	const ledger = deps.ledger;
-	const artifactsDir = (taskId) => join(dataDir, TASKS_DIR$1, taskId, ARTIFACTS_DIR);
-	const artifactPath = (taskId, artifactId) => join(artifactsDir(taskId), `${artifactId}${RECORD_SUFFIX}`);
-	const writeArtifact = (artifact) => atomicWrite(fs, artifactPath(artifact.taskId, artifact.id), `${JSON.stringify(artifact, null, 2)}\n`);
-	const readArtifact = async (taskId, artifactId) => {
-		const id = requireArtifactId(taskId, artifactId);
-		const path = artifactPath(taskId, id);
-		let text;
-		try {
-			text = await fs.readFile(path);
-		} catch (error) {
-			if (isEnoent(error)) throw new SocietyError("NOT_FOUND", `产物不存在: ${id}`);
-			throw new SocietyError("IO_ERROR", `读取失败: ${path}`, { cause: error });
-		}
-		let parsed;
-		try {
-			parsed = JSON.parse(text);
-		} catch (error) {
-			throw new SocietyError("CORRUPT_RECORD", `产物记录不是合法 JSON: ${path}`, { cause: error });
-		}
-		const reason = checkArtifact(parsed, id);
-		if (reason !== void 0) throw new SocietyError("CORRUPT_RECORD", `产物记录无效（${reason}）: ${path}`);
-		return parsed;
-	};
-	/** 以目录为准扫一遍该任务的产物：读不出来的文件进 problems，不静默消失。 */
-	const scan = async (taskId) => {
-		const dir = artifactsDir(taskId);
-		let names;
-		try {
-			names = await fs.readdir(dir);
-		} catch (error) {
-			if (isEnoent(error)) return {
-				artifacts: [],
-				problems: [],
-				names: /* @__PURE__ */ new Set()
-			};
-			throw new SocietyError("IO_ERROR", `读取失败: ${dir}`, { cause: error });
-		}
-		const result = {
-			artifacts: [],
-			problems: [],
-			names: new Set(names)
-		};
-		for (const name$1 of [...names].sort()) {
-			const id = name$1.endsWith(RECORD_SUFFIX) ? name$1.slice(0, -5) : void 0;
-			const parsed = id === void 0 ? void 0 : parseArtifactId(id);
-			if (id === void 0 || parsed === void 0 || parsed.taskId !== taskId) {
-				result.problems.push({
-					file: name$1,
-					reason: "不是本任务的产物记录文件名"
-				});
-				continue;
-			}
-			try {
-				result.artifacts.push(await readArtifact(taskId, id));
-			} catch (error) {
-				result.problems.push({
-					file: name$1,
-					reason: messageOf$1(error)
-				});
-			}
-		}
-		result.artifacts.sort((a, b) => parseArtifactId(a.id).seq - parseArtifactId(b.id).seq);
-		return result;
-	};
-	const maxSeq = (artifacts) => artifacts.reduce((max, artifact) => Math.max(max, parseArtifactId(artifact.id).seq), 0);
-	const replaceCurrent = (artifact, version) => ({
-		...artifact,
-		versions: [...artifact.versions.slice(0, -1), version],
-		currentVersion: version.version
-	});
-	return {
-		async submit(input, guard) {
-			const taskId = requireTaskId$1(input.taskId);
-			const name$1 = requireText(input.name, "name", NAME_MAX$1);
-			const category = requireText(input.category, "category", CATEGORY_MAX$1);
-			const changeSummary = requireText(input.changeSummary, "changeSummary", SUMMARY_MAX);
-			const contentPath = requireText(input.contentPath, "contentPath", PATH_MAX);
-			const derivedFrom = input.derivedFrom === void 0 ? void 0 : requireText(input.derivedFrom, "derivedFrom", DERIVED_FROM_MAX);
-			const agentId = requireText(input.agentId, "agentId", AGENT_ID_MAX);
-			return enqueue(async () => {
-				await ledger.read(taskId);
-				const { artifacts } = await scan(taskId);
-				const existing = artifacts.find((artifact$1) => artifact$1.name === name$1);
-				let artifact;
-				let version;
-				let created = false;
-				if (existing !== void 0) {
-					if (existing.category !== category) throw new SocietyError("CONFLICT", `产物「${name$1}」已登记为分类「${existing.category}」，分类建后不改`);
-					version = {
-						version: currentVersionOf(existing).version + 1,
-						changeSummary,
-						createdAt: now(),
-						createdByAgentId: agentId,
-						contentPath,
-						status: "draft",
-						reviews: [],
-						...derivedFrom === void 0 ? {} : { derivedFrom }
-					};
-					artifact = {
-						...existing,
-						versions: [...existing.versions, version],
-						currentVersion: version.version
-					};
-				} else {
-					const seq = maxSeq(artifacts) + 1;
-					if (seq > SEQ_MAX$1) throw new SocietyError("CONFLICT", `任务 ${taskId} 的产物序号已用尽`);
-					version = {
-						version: 1,
-						changeSummary,
-						createdAt: now(),
-						createdByAgentId: agentId,
-						contentPath,
-						status: "draft",
-						reviews: [],
-						...derivedFrom === void 0 ? {} : { derivedFrom }
-					};
-					artifact = {
-						id: `${taskId}-a${seq}`,
-						taskId,
-						name: name$1,
-						category,
-						createdByAgentId: agentId,
-						versions: [version],
-						currentVersion: 1
-					};
-					created = true;
-				}
-				await guard?.(artifact, version);
-				await writeArtifact(artifact);
-				if (created) await ledger.attachArtifact(taskId, artifact.id);
-				return {
-					artifact,
-					version,
-					created
-				};
-			});
-		},
-		async review(input, guard) {
-			const taskId = requireTaskId$1(input.taskId);
-			const artifactId = requireArtifactId(taskId, input.artifactId);
-			const verdict = input.verdict;
-			if (verdict !== "approve" && verdict !== "request_changes") throw new SocietyError("INVALID_INPUT", `verdict 必须是 approve 或 request_changes: ${String(verdict)}`);
-			const comment = input.comment === void 0 ? void 0 : requireText(input.comment, "comment", COMMENT_MAX);
-			const reviewerId = requireText(input.reviewerId, "reviewerId", AGENT_ID_MAX);
-			return enqueue(async () => {
-				await ledger.read(taskId);
-				const artifact = await readArtifact(taskId, artifactId);
-				const version = currentVersionOf(artifact);
-				if (version.status === "final") throw new SocietyError("CONFLICT", `产物「${artifact.name}」当前版本已定稿，不能再评审；要改请提交新版本`);
-				await guard?.(artifact, version);
-				const last = version.reviews.at(-1);
-				if (last !== void 0 && last.reviewer === reviewerId && last.verdict === verdict && last.comment === comment) return {
-					artifact,
-					version,
-					duplicate: true
-				};
-				const review = {
-					reviewer: reviewerId,
-					verdict,
-					at: now(),
-					...comment === void 0 ? {} : { comment }
-				};
-				const next = {
-					...version,
-					status: verdict === "approve" ? "approved" : "draft",
-					reviews: [...version.reviews, review]
-				};
-				const nextArtifact = replaceCurrent(artifact, next);
-				await writeArtifact(nextArtifact);
-				return {
-					artifact: nextArtifact,
-					version: next,
-					duplicate: false
-				};
-			});
-		},
-		async finalize(input, guard) {
-			const taskId = requireTaskId$1(input.taskId);
-			const artifactId = requireArtifactId(taskId, input.artifactId);
-			return enqueue(async () => {
-				await ledger.read(taskId);
-				const artifact = await readArtifact(taskId, artifactId);
-				const version = currentVersionOf(artifact);
-				await guard?.(artifact, version);
-				if (version.status === "final") return {
-					artifact,
-					version,
-					alreadyFinal: true
-				};
-				if (version.status !== "approved") throw new SocietyError("CONFLICT", `产物「${artifact.name}」当前版本是 ${version.status}，只有 approved 才能定稿`);
-				const next = {
-					...version,
-					status: "final"
-				};
-				const nextArtifact = replaceCurrent(artifact, next);
-				await writeArtifact(nextArtifact);
-				return {
-					artifact: nextArtifact,
-					version: next,
-					alreadyFinal: false
-				};
-			});
-		},
-		read: readArtifact,
-		async list(filter) {
-			const taskId = requireTaskId$1(filter.taskId);
-			const task = await ledger.read(taskId);
-			const { artifacts, problems, names } = await scan(taskId);
-			for (const id of task.artifacts) if (!names.has(`${id}${RECORD_SUFFIX}`)) problems.push({
-				file: `${id}${RECORD_SUFFIX}`,
-				reason: "任务记录已登记，但产物文件不存在"
-			});
-			return {
-				artifacts: artifacts.filter((artifact) => (filter.category === void 0 || artifact.category === filter.category) && (filter.status === void 0 || currentVersionOf(artifact).status === filter.status)),
-				problems
-			};
-		},
-		async reconcile() {
-			const attached = [];
-			const missing = [];
-			const removedTemp = [];
-			for (const task of await ledger.list()) {
-				const listed = new Set(task.artifacts);
-				const { artifacts, names } = await scan(task.id);
-				for (const name$1 of names) {
-					const match = ORPHAN_TEMP_PATTERN.exec(name$1);
-					if (match === null || match[2] === String(process.pid)) continue;
-					try {
-						await fs.remove(join(artifactsDir(task.id), name$1));
-						removedTemp.push(name$1);
-					} catch (error) {
-						console.warn(`[dsh-agent-society] 清理临时文件失败 ${name$1}: ${messageOf$1(error)}`);
-					}
-				}
-				for (const artifact of artifacts) {
-					if (listed.has(artifact.id)) continue;
-					await ledger.attachArtifact(task.id, artifact.id);
-					attached.push(artifact.id);
-				}
-				for (const id of task.artifacts) if (!names.has(`${id}${RECORD_SUFFIX}`)) missing.push(id);
-			}
-			return {
-				attached,
-				missing,
-				removedTemp
-			};
-		}
-	};
-}
-
-//#endregion
-//#region src/society/board-doc.ts
-const BOARD_TITLE = "# 任务看板";
-/** 四个固定栏目，按 BOARD.md 里的顺序。 */
-const BOARD_SECTIONS = [
-	{
-		id: "goal",
-		title: "目标",
-		empty: "（待填写）"
-	},
-	{
-		id: "decisions",
-		title: "决策",
-		empty: "（暂无）"
-	},
-	{
-		id: "assignments",
-		title: "分工表",
-		empty: "（暂无）"
-	},
-	{
-		id: "rules",
-		title: "规则",
-		empty: "（暂无）"
-	}
-];
-const BOARD_SECTION_IDS = BOARD_SECTIONS.map((section) => section.id);
-function definitionOf(id) {
-	const found = BOARD_SECTIONS.find((section) => section.id === id);
-	if (found === void 0) throw new SocietyError("INVALID_INPUT", `未知看板栏目: ${String(id)}`);
-	return found;
-}
-/** 初始模板：四个栏目，内容都是占位。 */
-function initialBoardBlocks() {
-	return BOARD_SECTIONS.map((section) => ({
-		title: section.title,
-		content: section.empty
-	}));
-}
-/** 解析 BOARD.md：按二级标题切块，标题行之前的内容（一级标题等）不保留。 */
-function parseBoardDocument(text) {
-	const blocks = [];
-	let current;
-	for (const raw of text.split("\n")) {
-		const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-		if (line.startsWith("## ")) {
-			current = {
-				title: line.slice(3).trim(),
-				lines: []
-			};
-			blocks.push(current);
-			continue;
-		}
-		current?.lines.push(line);
-	}
-	return blocks.map((block) => ({
-		title: block.title,
-		content: block.lines.join("\n").trim()
-	}));
-}
-function renderBoardDocument(blocks) {
-	const parts = [BOARD_TITLE];
-	for (const block of blocks) {
-		const known = BOARD_SECTIONS.find((section) => section.title === block.title);
-		const content = block.content.trim() === "" ? known?.empty ?? "" : block.content.trim();
-		parts.push(`## ${block.title}`, content);
-	}
-	return `${parts.join("\n\n")}\n`;
-}
-/** 四个固定栏目的当前内容（文件里缺某个栏目时内容为空串）。 */
-function boardSections(blocks) {
-	return BOARD_SECTIONS.map((section) => {
-		const block = blocks.find((candidate) => candidate.title === section.title);
-		return {
-			id: section.id,
-			title: section.title,
-			content: block?.content ?? ""
-		};
-	});
-}
-/** 把某个栏目换成新内容；文件里没有这个栏目就追加到末尾。内容相同返回 changed=false。 */
-function replaceBoardSection(blocks, id, content) {
-	const definition = definitionOf(id);
-	const next = content.trim();
-	const index = blocks.findIndex((block) => block.title === definition.title);
-	if (index < 0) return {
-		blocks: [...blocks, {
-			title: definition.title,
-			content: next
-		}],
-		changed: true
-	};
-	if (blocks[index].content === next) return {
-		blocks,
-		changed: false
-	};
-	return {
-		blocks: blocks.map((block, position) => position === index ? {
-			title: definition.title,
-			content: next
-		} : block),
-		changed: true
-	};
-}
-const POST_FENCE_START = "<!-- dsh-agent-society:post -->";
-const POST_FENCE_END = "<!-- /dsh-agent-society:post -->";
-function corrupt(fileBase, reason) {
-	return new SocietyError("CORRUPT_RECORD", `帖子文件 ${fileBase}.md 无效：${reason}`);
-}
-/** 序列化帖子文件内容。 */
-function serializePostDocument(post) {
-	return `${POST_FENCE_START}\n${JSON.stringify({
-		seq: post.seq,
-		category: post.category,
-		title: post.title,
-		authorAgentId: post.authorAgentId,
-		...post.authorRoleId === void 0 ? {} : { authorRoleId: post.authorRoleId },
-		createdAt: post.createdAt
-	})}\n${POST_FENCE_END}\n${post.body.replace(/\n+$/, "")}\n`;
-}
-/** 解析帖子文件内容；格式不对抛 CORRUPT_RECORD。fileSeq 是文件名里的序号，必须与围栏里的一致。 */
-function parsePostDocument(fileSeq, text) {
-	const fileBase = String(fileSeq);
-	const lines = text.split("\n").map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
-	if (lines[0] !== POST_FENCE_START) throw corrupt(fileBase, "文件必须以帖子围栏开头");
-	const end = lines.findIndex((line, index) => index > 0 && line === POST_FENCE_END);
-	if (end < 0) throw corrupt(fileBase, "帖子围栏缺结束标记");
-	let parsed;
-	try {
-		parsed = JSON.parse(lines.slice(1, end).join("\n"));
-	} catch (error) {
-		throw corrupt(fileBase, `帖子围栏不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
-	}
-	const record = parsed;
-	if (record === null || typeof record !== "object" || Array.isArray(record)) throw corrupt(fileBase, "帖子围栏必须是对象");
-	const isText = (value) => typeof value === "string" && value.trim() !== "";
-	if (record.seq !== fileSeq) throw corrupt(fileBase, `帖子围栏 seq（${String(record.seq)}）与文件名不一致`);
-	if (!isText(record.category)) throw corrupt(fileBase, "帖子围栏缺 category");
-	if (!isText(record.title)) throw corrupt(fileBase, "帖子围栏缺 title");
-	if (!isText(record.authorAgentId)) throw corrupt(fileBase, "帖子围栏缺 authorAgentId");
-	if (record.authorRoleId !== void 0 && !isText(record.authorRoleId)) throw corrupt(fileBase, "帖子围栏 authorRoleId 不是字符串");
-	if (typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) throw corrupt(fileBase, "帖子围栏 createdAt 不是数字");
-	const post = {
-		seq: fileSeq,
-		category: record.category,
-		title: record.title,
-		body: lines.slice(end + 1).join("\n").replace(/\n+$/, ""),
-		authorAgentId: record.authorAgentId,
-		createdAt: record.createdAt
-	};
-	if (typeof record.authorRoleId === "string") post.authorRoleId = record.authorRoleId;
-	return post;
-}
-
-//#endregion
-//#region src/society/board-store.ts
-const TASKS_DIR = "tasks";
-const BOARD_DIR = "board";
-const BOARD_FILE = "BOARD.md";
-const POSTS_DIR = "posts";
-const CATEGORY_MAX = 64;
-const TITLE_MAX = 200;
-const BODY_MAX = 1e5;
-const AUTHOR_MAX = 160;
-const ROLE_ID_MAX = 64;
-const SECTION_MAX = 1e5;
-const SEQ_MAX = 999999999;
-const POST_FILE_PATTERN = /^([1-9][0-9]{0,8})\.md$/;
-function requireTaskId(value) {
-	if (typeof value !== "string" || !isTaskId(value)) throw new SocietyError("INVALID_INPUT", `非法任务 ID: ${String(value)}`);
-	return value;
-}
-function requireSection(value) {
-	if (typeof value !== "string" || !BOARD_SECTION_IDS.includes(value)) throw new SocietyError("INVALID_INPUT", `未知看板栏目: ${String(value)}（可选 ${BOARD_SECTION_IDS.join(" / ")}）`);
-	return value;
-}
-function createBoardStore(deps) {
-	const fs = deps.fs ?? nodeFs();
-	const now = deps.now ?? (() => Date.now());
-	const enqueue = deps.queue ?? createWriteQueue();
-	const boardPath = (taskId) => join(deps.dataDir, TASKS_DIR, taskId, BOARD_DIR, BOARD_FILE);
-	const postsDir = (taskId) => join(deps.dataDir, TASKS_DIR, taskId, BOARD_DIR, POSTS_DIR);
-	const postPath = (taskId, seq) => join(postsDir(taskId), `${seq}.md`);
-	const readBoard = async (taskId) => {
-		try {
-			return parseBoardDocument(await fs.readFile(boardPath(taskId)));
-		} catch (error) {
-			if (isEnoent(error)) return initialBoardBlocks();
-			throw new SocietyError("IO_ERROR", `读取失败: ${boardPath(taskId)}`, { cause: error });
-		}
-	};
-	const readPosts = async (taskId) => {
-		let names;
-		try {
-			names = await fs.readdir(postsDir(taskId));
-		} catch (error) {
-			if (isEnoent(error)) return {
-				posts: [],
-				latestSeq: 0,
-				problems: []
-			};
-			throw new SocietyError("IO_ERROR", `读取失败: ${postsDir(taskId)}`, { cause: error });
-		}
-		const posts = [];
-		const problems = [];
-		let latestSeq = 0;
-		for (const name$1 of names) {
-			const match = POST_FILE_PATTERN.exec(name$1);
-			if (match === null) {
-				problems.push({
-					file: name$1,
-					reason: "不是帖子文件名（应为 <序号>.md）"
-				});
-				continue;
-			}
-			const seq = Number(match[1]);
-			latestSeq = Math.max(latestSeq, seq);
-			try {
-				posts.push(parsePostDocument(seq, await fs.readFile(postPath(taskId, seq))));
-			} catch (error) {
-				problems.push({
-					file: name$1,
-					reason: messageOf$1(error)
-				});
-			}
-		}
-		posts.sort((a, b) => a.seq - b.seq);
-		return {
-			posts,
-			latestSeq,
-			problems
-		};
-	};
-	return {
-		async readSections(taskId) {
-			return boardSections(await readBoard(requireTaskId(taskId)));
-		},
-		async read(taskId, sinceSeq) {
-			const id = requireTaskId(taskId);
-			let since = 0;
-			if (sinceSeq !== void 0) {
-				if (!Number.isInteger(sinceSeq) || sinceSeq < 0) throw new SocietyError("INVALID_INPUT", `sinceSeq 必须是非负整数: ${String(sinceSeq)}`);
-				since = sinceSeq;
-			}
-			const blocks = await readBoard(id);
-			const { posts, latestSeq, problems } = await readPosts(id);
-			return {
-				sections: boardSections(blocks),
-				text: renderBoardDocument(blocks),
-				posts: posts.filter((post) => post.seq > since),
-				latestSeq,
-				problems
-			};
-		},
-		async updateSection(taskId, section, content, guard) {
-			const id = requireTaskId(taskId);
-			const sectionId = requireSection(section);
-			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
-			if (content.length > SECTION_MAX) throw new SocietyError("INVALID_INPUT", `content 超过 ${SECTION_MAX} 个字符`);
-			const result = await enqueue(async () => {
-				const blocks = await readBoard(id);
-				await guard?.();
-				const next = replaceBoardSection(blocks, sectionId, content);
-				if (next.changed) await atomicWrite(fs, boardPath(id), renderBoardDocument(next.blocks));
-				return {
-					sections: boardSections(next.blocks),
-					text: renderBoardDocument(next.blocks),
-					changed: next.changed
-				};
-			});
-			if (result.changed) await deps.ledger?.bumpContextVersion(id);
-			return result;
-		},
-		async post(taskId, input, guard) {
-			const id = requireTaskId(taskId);
-			const category = requireText(input.category, "category", CATEGORY_MAX).replace(/\s+/g, " ");
-			const title = requireText(input.title, "title", TITLE_MAX).replace(/\s+/g, " ");
-			const body = requireText(input.body, "body", BODY_MAX);
-			const authorAgentId = requireText(input.authorAgentId, "authorAgentId", AUTHOR_MAX);
-			const authorRoleId = input.authorRoleId === void 0 ? void 0 : requireText(input.authorRoleId, "authorRoleId", ROLE_ID_MAX);
-			return enqueue(async () => {
-				const { latestSeq } = await readPosts(id);
-				await guard?.();
-				const seq = latestSeq + 1;
-				if (seq > SEQ_MAX) throw new SocietyError("CONFLICT", `任务 ${id} 的帖子序号已用尽`);
-				const post = {
-					seq,
-					category,
-					title,
-					body,
-					authorAgentId,
-					...authorRoleId === void 0 ? {} : { authorRoleId },
-					createdAt: now()
-				};
-				await atomicWrite(fs, postPath(id, seq), serializePostDocument(post));
-				return post;
-			});
-		}
-	};
-}
-
-//#endregion
 //#region src/society/role-doc.ts
 const ROLE_FENCE_START = "<!-- dsh-agent-society:role -->";
 const ROLE_FENCE_END = "<!-- /dsh-agent-society:role -->";
@@ -4260,56 +3186,9 @@ function createRoleStore(dataDir, deps = {}) {
 }
 
 //#endregion
-//#region src/society/root-guidance.ts
-/** 指引文件名（<dataDir> 根下）。 */
-const ROOT_PRESET_FILE = "root-preset.md";
-/** 内置默认指引正文（root-preset.md 收录同一份；测试断言两者一致）。 */
-const ROOT_GUIDANCE = [
-	"## 组队：三种方式怎么选",
-	"用 society_create_agent 起成员，它的 mode 决定组队方式：",
-	"- spawn（默认）：全新会话，成员只知道本任务的公共上下文和 briefing 里的一次性交办。任务讲得清楚就用它；交办要写全：目标、约束、验收条件、材料在哪。",
-	"- fork：成员继承你当前会话的上下文，沿用你的预设，不能另选预设。你已经聊了很多背景时用它；关键结论仍要写进 briefing。",
-	"- clone：成员带上本任务另一位成员最近的对话摘录，不是等价克隆，看不到工具调用与工具输出。接手别人做到一半的活时用它。",
-	"",
-	"## 公共上下文",
-	"- 规则、契约这类所有成员都要知道的事写进任务上下文模板（society_update_task_context），不要在每条 briefing 里重复；已启动的成员不会自动收到新内容。",
-	"- 目标、已定的决策、分工、规则写进看板栏目（society_board_update，只有你能改），它们会进之后创建的每个成员的启动提示词。",
-	"",
-	"## 沟通",
-	"- 对成员追加要求或答复：society_send_message。你不是成员，不能用 society_message_member。",
-	"- 成员之间点对点直发只表示「进了对方收件箱」，不代表已读或已处理；要留痕、让全任务都看得到的事（公告、决策、提问、进展）发看板 society_board_post。",
-	"",
-	"## 收口（你负责）",
-	"- 成员有产出时，让它用 society_submit_artifact 登记；评审用 society_review_artifact，不要批准自己提交的版本；定稿用 society_finalize_artifact，只由你做。",
-	"- 成员报告先看结论与证据；没验证的部分如实转达用户，不替用户验收、不替用户拍板。",
-	"- 任务做完用 society_close_task 关闭，关闭后只读。"
-].join("\n");
-/** 种入用的文件内容：内置指引正文本身（用户可改）。 */
-function defaultRootPresetFile() {
-	return `${ROOT_GUIDANCE}\n`;
-}
-/**
-* 读 <dataDir>/root-preset.md：没有就种入内置默认；有就读用户的那一份，永不覆盖。
-* 读失败或内容为空时用内置默认（种入失败也只退回内置默认，不挡装载）。
-*/
-async function loadRootGuidance(fs, dataDir) {
-	const path = join(dataDir, ROOT_PRESET_FILE);
-	try {
-		const existing = await fs.readFile(path);
-		return existing.trim() === "" ? ROOT_GUIDANCE : existing;
-	} catch (error) {
-		if (error?.code !== "ENOENT") return ROOT_GUIDANCE;
-	}
-	try {
-		await fs.mkdirp(dataDir);
-		await fs.writeFile(path, defaultRootPresetFile());
-	} catch {}
-	return ROOT_GUIDANCE;
-}
-
-//#endregion
 //#region src/society/session-lifecycle.ts
 function createSessionLifecycle(deps) {
+	const rootHandles = /* @__PURE__ */ new Map();
 	const requireHost = () => {
 		const host = deps.subagents();
 		if (host === void 0 || typeof host.startActivation !== "function" || typeof host.sendMessage !== "function") throw new SocietyError("HOST_UNAVAILABLE", "宿主子代理服务（subagents）不可用");
@@ -4320,70 +3199,53 @@ function createSessionLifecycle(deps) {
 		if (host === void 0 || typeof host.readSurface !== "function") throw new SocietyError("HOST_UNAVAILABLE", "宿主会话查询服务（sessionQuery）不可用");
 		return host;
 	};
+	const sendMessage = async (input) => {
+		const host = requireHost();
+		let messageId;
+		try {
+			messageId = await host.sendMessage(input.sender, input.targetId, [{
+				type: "text",
+				text: input.content
+			}], { signal: input.signal ?? new AbortController().signal });
+		} catch (error) {
+			throw new SocietyError("HOST_ERROR", `向会话 ${input.targetId} 投消息失败：${messageOf$1(error)}`, { cause: error });
+		}
+		return { messageId: typeof messageId === "string" ? messageId : String(messageId) };
+	};
 	return {
 		async startActivation(input) {
 			const label = requireText(input.label, "label", 200);
-			const mode = input.mode ?? "spawn";
-			if (mode !== "spawn" && mode !== "fork") throw new SocietyError("INVALID_INPUT", `未知组队方式: ${String(mode)}`);
-			const ignored = [];
-			let agentPreset = input.agentPreset;
-			let agentOptions = input.agentOptions;
-			if (mode === "fork") {
-				if (agentPreset !== void 0) {
-					ignored.push("agentPreset");
-					agentPreset = void 0;
-				}
-				if (agentOptions !== void 0 && Object.hasOwn(agentOptions, "agentPreset")) {
-					const rest = { ...agentOptions };
-					delete rest.agentPreset;
-					agentOptions = rest;
-					ignored.push("agentOptions.agentPreset");
-				}
-			}
+			const childId = requireText(input.childId, "childId", 200);
+			const cwd = input.cwd === void 0 ? void 0 : requireText(input.cwd, "cwd", 1024);
+			const agentPreset = input.agentPreset === void 0 ? void 0 : requireText(input.agentPreset, "agentPreset", 200);
 			const host = requireHost();
 			let receipt;
 			try {
 				receipt = await host.startActivation({
-					provider: mode,
+					provider: "spawn",
 					label,
 					parent: input.parent,
 					prompt: [{
 						type: "text",
 						text: input.prompt
 					}],
-					childId: input.childId,
-					...input.maxDepth === void 0 ? {} : { maxDepth: input.maxDepth },
+					childId,
+					...cwd === void 0 ? {} : { cwd },
 					...agentPreset === void 0 ? {} : { agentPreset },
-					...agentOptions === void 0 ? {} : { agentOptions },
 					signal: input.signal ?? new AbortController().signal,
 					delivery: "parent"
 				});
 			} catch (error) {
-				throw new SocietyError("HOST_ERROR", `启动成员会话失败（childId=${input.childId}）：${messageOf$1(error)}`, { cause: error });
+				throw new SocietyError("HOST_ERROR", `启动成员会话失败（childId=${childId}）：${messageOf$1(error)}`, { cause: error });
 			}
 			const echoed = receipt?.childId;
-			if (echoed !== input.childId) throw new SocietyError("HOST_ERROR", `宿主回执的 childId 与预分配不一致（预分配 ${input.childId}，回执 ${String(echoed)}）`);
+			if (echoed !== childId) throw new SocietyError("HOST_ERROR", `宿主回执的 childId 与预分配不一致（预分配 ${childId}，回执 ${String(echoed)}）`);
 			receipt.result?.catch((error) => {
-				console.warn(`[dsh-agent-society] 成员会话 ${input.childId} 结束时报错: ${messageOf$1(error)}`);
+				console.warn(`[dsh-agent-society] 成员会话 ${childId} 结束时报错: ${messageOf$1(error)}`);
 			});
-			return {
-				childId: input.childId,
-				...ignored.length > 0 ? { ignored } : {}
-			};
+			return { childId };
 		},
-		async sendMessage(input) {
-			const host = requireHost();
-			let messageId;
-			try {
-				messageId = await host.sendMessage(input.sender, input.childId, [{
-					type: "text",
-					text: input.content
-				}], { signal: input.signal ?? new AbortController().signal });
-			} catch (error) {
-				throw new SocietyError("HOST_ERROR", `向成员 ${input.childId} 投消息失败：${messageOf$1(error)}`, { cause: error });
-			}
-			return { messageId: typeof messageId === "string" ? messageId : String(messageId) };
-		},
+		sendMessage,
 		async readSurface(input) {
 			const host = requireSessionQuery();
 			let raw;
@@ -4405,6 +3267,606 @@ function createSessionLifecycle(deps) {
 				});
 			}
 			return { events: surface };
+		},
+		registerRootHandle(rootSessionId, agent) {
+			rootHandles.set(requireText(rootSessionId, "rootSessionId", 200), agent);
+		},
+		getRootHandle(rootSessionId) {
+			return rootHandles.get(rootSessionId);
+		},
+		clearRootHandles() {
+			rootHandles.clear();
+		},
+		async relayMemberMessage(input) {
+			const rootAgent = rootHandles.get(input.rootSessionId);
+			if (rootAgent === void 0) throw new SocietyError("HOST_UNAVAILABLE", `工作空间 ${input.rootSessionId} 的 Root 会话当前不在线`);
+			return sendMessage({
+				sender: rootAgent,
+				targetId: input.targetChildId,
+				content: input.content,
+				signal: input.signal
+			});
+		},
+		async retireMember(input) {
+			const childId = requireText(input.childId, "childId", 200);
+			const host = requireHost();
+			const warnings = [];
+			let interrupted = false;
+			let drained = false;
+			if (typeof host.interrupt !== "function") warnings.push(`宿主不支持 interrupt，成员 ${childId} 未能中断`);
+			else try {
+				await host.interrupt(childId, {
+					kind: "ancestor",
+					agent: input.parent
+				});
+				interrupted = true;
+			} catch (error) {
+				warnings.push(`中断成员 ${childId} 失败：${messageOf$1(error)}`);
+			}
+			if (typeof host.drainChildren !== "function") warnings.push(`宿主不支持 drainChildren，成员 ${childId} 的执行句柄未能释放`);
+			else try {
+				await host.drainChildren(input.parent, [childId]);
+				drained = true;
+			} catch (error) {
+				warnings.push(`释放成员 ${childId} 的执行句柄失败：${messageOf$1(error)}`);
+			}
+			return {
+				interrupted,
+				drained,
+				warnings
+			};
+		}
+	};
+}
+
+//#endregion
+//#region src/society/prompt.ts
+/** 自治团队协作原则：进入公共段，不因成员不同而变化。 */
+const COLLABORATION_RULES = [
+	"- 与队友自由讨论，可以先讨论再执行，也可以边讨论边执行；不绑定固定流程。",
+	"- 工作空间内除 `.meta/` 外的文档、目录和产物由团队自由组织与维护。",
+	"- 疑问先与队友讨论，仍无法解决时汇总报 Root，由 Root 决定是否转问用户。",
+	"- 出现争议时先把观点与依据说清楚，最终服从 Root 裁决。",
+	"- 汇报先说结论，再说依据：做了什么、证据在哪、哪些没验证。"
+].join("\n");
+/** 只裁掉首尾空行，不改写公共上下文正文。 */
+function trimBlankLines(text) {
+	return text.replace(/^(?:\r?\n)+/, "").replace(/(?:\r?\n)+$/, "");
+}
+/**
+* 渲染公共段。
+*
+* 同一 (workspace.rootSessionId, workspace.contextVersion) 与同一 contextBody 下，
+* 输出必须逐字节一致；createdAt 等元数据不进入文本。
+*/
+function renderSharedContext(workspace, contextBody) {
+	const lines = [
+		"# 协作工作空间",
+		`- 工作空间根目录：${workspace.workspaceDir}`,
+		"",
+		"## 工作空间约定",
+		"- 工作空间内除 `.meta/` 由插件管理外，其余目录与文件完全由团队自由组织、命名与维护。",
+		"- `.meta/` 只保存插件元数据，成员不要手工修改。",
+		"",
+		"## 自治协作原则",
+		COLLABORATION_RULES
+	];
+	const context = contextBody === void 0 ? "" : trimBlankLines(contextBody);
+	if (context.trim() !== "") lines.push("", "## 公共上下文", context);
+	return lines.join("\n");
+}
+
+//#endregion
+//#region src/society/workspace-store.ts
+const SOCIETY_DIR_NAME = ".agent-society";
+const META_DIR_NAME = ".meta";
+const WORKSPACE_META_FILE = "workspace.json";
+const CONTEXT_FILE = "context.md";
+const WORKSPACES_INDEX_FILE = "workspaces-index.json";
+const ROOT_SESSION_ID_MAX = 160;
+const PROJECT_DIR_MAX = 1024;
+const CONTEXT_MAX = 2e5;
+const DEFAULT_CONTEXT_CACHE_LIMIT = 64;
+/** 校验 rootSessionId：非空、限长、禁 `..` 与路径分隔符及控制字符。非法抛 INVALID_INPUT。 */
+function validateRootSessionId(value) {
+	const id = requireText(value, "rootSessionId", ROOT_SESSION_ID_MAX);
+	if (id === "." || id === ".." || id.includes("..")) throw new SocietyError("INVALID_INPUT", "rootSessionId 不能包含 ..");
+	if (/[\\/]/.test(id)) throw new SocietyError("INVALID_INPUT", "rootSessionId 不能包含路径分隔符");
+	if (/[\u0000-\u001f\u007f]/.test(id)) throw new SocietyError("INVALID_INPUT", "rootSessionId 不能含控制字符");
+	return id;
+}
+/** 校验 projectDir：非空字符串、限长、无控制字符。 */
+function validateProjectDir(value) {
+	if (typeof value !== "string") throw new SocietyError("INVALID_INPUT", "projectDir 必须是字符串");
+	const dir = value.trim();
+	if (dir === "") throw new SocietyError("INVALID_INPUT", "projectDir 不能为空");
+	if (dir.length > PROJECT_DIR_MAX) throw new SocietyError("INVALID_INPUT", `projectDir 超过 ${PROJECT_DIR_MAX} 个字符`);
+	if (/[\u0000-\u001f\u007f]/.test(dir)) throw new SocietyError("INVALID_INPUT", "projectDir 不能含控制字符");
+	return dir;
+}
+/** 工作空间目录：<projectDir>/.agent-society/<rootSessionId>。 */
+function workspaceDirOf(projectDir, rootSessionId) {
+	return join(projectDir, SOCIETY_DIR_NAME, rootSessionId);
+}
+/** .meta 目录。 */
+function metaDirOf(projectDir, rootSessionId) {
+	return join(workspaceDirOf(projectDir, rootSessionId), META_DIR_NAME);
+}
+/** workspace.json 路径。 */
+function workspaceMetaPathOf(projectDir, rootSessionId) {
+	return join(metaDirOf(projectDir, rootSessionId), WORKSPACE_META_FILE);
+}
+/** context.md 路径。 */
+function contextPathOf(projectDir, rootSessionId) {
+	return join(metaDirOf(projectDir, rootSessionId), CONTEXT_FILE);
+}
+function parseMeta(path, value) {
+	const row = value;
+	if (!(row !== null && typeof row === "object" && !Array.isArray(row) && typeof row.rootSessionId === "string" && row.rootSessionId !== "" && typeof row.projectDir === "string" && row.projectDir !== "" && typeof row.workspaceDir === "string" && row.workspaceDir !== "" && typeof row.contextVersion === "number" && Number.isInteger(row.contextVersion) && row.contextVersion >= 0 && typeof row.createdAt === "number" && Number.isFinite(row.createdAt))) throw new SocietyError("CORRUPT_RECORD", `工作空间元信息字段不完整或类型不对: ${path}`);
+	return {
+		rootSessionId: row.rootSessionId,
+		projectDir: row.projectDir,
+		workspaceDir: row.workspaceDir,
+		contextVersion: row.contextVersion,
+		createdAt: row.createdAt
+	};
+}
+const defaultRender = (workspace, contextBody) => renderSharedContext(workspace, contextBody);
+function createWorkspaceStore(dataDir, deps = {}) {
+	const fs = deps.fs ?? nodeFs();
+	const now = deps.now ?? (() => Date.now());
+	const enqueue = deps.queue ?? createWriteQueue();
+	const render = deps.render ?? defaultRender;
+	const cacheLimit = Math.max(1, deps.contextCacheLimit ?? DEFAULT_CONTEXT_CACHE_LIMIT);
+	const indexPath = join(dataDir, WORKSPACES_INDEX_FILE);
+	/** 公共段缓存：key = `${rootSessionId}@${contextVersion}`。 */
+	const contextCache = /* @__PURE__ */ new Map();
+	const readIndex = async () => {
+		const parsed = await readJsonFile(fs, indexPath, "工作空间索引");
+		if (parsed === void 0) return { workspaces: {} };
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SocietyError("CORRUPT_RECORD", `工作空间索引不是对象: ${indexPath}`);
+		const raw = parsed.workspaces;
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `工作空间索引缺 workspaces 对象: ${indexPath}`);
+		const workspaces = {};
+		for (const [key, entry] of Object.entries(raw)) {
+			const meta = parseMeta(indexPath, entry);
+			if (meta.rootSessionId !== key) throw new SocietyError("CORRUPT_RECORD", `工作空间索引的键与 rootSessionId 不一致: ${indexPath}`);
+			workspaces[key] = meta;
+		}
+		return { workspaces };
+	};
+	const writeIndex = (index) => atomicWrite(fs, indexPath, `${JSON.stringify(index, null, 2)}\n`);
+	const readMeta = async (projectDir, rootSessionId) => {
+		const path = workspaceMetaPathOf(projectDir, rootSessionId);
+		const parsed = await readJsonFile(fs, path, "工作空间元信息");
+		if (parsed === void 0) return void 0;
+		const meta = parseMeta(path, parsed);
+		if (meta.rootSessionId !== rootSessionId) throw new SocietyError("CORRUPT_RECORD", `workspace.json 的 rootSessionId 与路径不一致: ${path}`);
+		return meta;
+	};
+	/** 读 context.md 全文；不存在返回 ''；读失败或非 UTF-8 走 IO_ERROR。 */
+	const readContextFile = async (projectDir, rootSessionId) => {
+		const path = contextPathOf(projectDir, rootSessionId);
+		try {
+			return {
+				text: await fs.readFile(path),
+				exists: true
+			};
+		} catch (error) {
+			if (isEnoent(error)) return {
+				text: "",
+				exists: false
+			};
+			throw new SocietyError("IO_ERROR", `读取失败: ${path}`, { cause: error });
+		}
+	};
+	/** 不经写队列的读：先查索引确定 projectDir，再读 workspace.json（权威）。 */
+	const getMeta = async (rootSessionId) => {
+		const id = validateRootSessionId(rootSessionId);
+		const entry = (await readIndex()).workspaces[id];
+		if (entry === void 0) throw new SocietyError("NOT_FOUND", `工作空间不存在: ${id}`);
+		const meta = await readMeta(entry.projectDir, id);
+		if (meta === void 0) throw new SocietyError("NOT_FOUND", `工作空间元数据不存在: ${entry.projectDir}`);
+		return meta;
+	};
+	const remember = (key, text) => {
+		contextCache.delete(key);
+		contextCache.set(key, text);
+		while (contextCache.size > cacheLimit) {
+			const oldest = contextCache.keys().next().value;
+			if (oldest === void 0) break;
+			contextCache.delete(oldest);
+		}
+	};
+	return {
+		async ensure(rootSessionId, projectDir) {
+			const id = validateRootSessionId(rootSessionId);
+			const dir = validateProjectDir(projectDir);
+			return enqueue(async () => {
+				const index = await readIndex();
+				const byIndex = index.workspaces[id];
+				if (byIndex !== void 0 && byIndex.projectDir !== dir) throw new SocietyError("CONFLICT", `工作空间 ${id} 已绑定到另一个项目目录: ${byIndex.projectDir}`);
+				const existing = await readMeta(dir, id);
+				if (existing !== void 0) {
+					if (existing.projectDir !== dir) throw new SocietyError("CONFLICT", `工作空间 ${id} 的 workspace.json 指向另一个项目目录: ${existing.projectDir}`);
+					if (byIndex === void 0) {
+						index.workspaces[id] = existing;
+						await writeIndex(index);
+					}
+					return existing;
+				}
+				const meta = {
+					rootSessionId: id,
+					projectDir: dir,
+					workspaceDir: workspaceDirOf(dir, id),
+					contextVersion: 0,
+					createdAt: byIndex?.createdAt ?? now()
+				};
+				await fs.mkdirp(metaDirOf(dir, id));
+				await atomicWrite(fs, workspaceMetaPathOf(dir, id), `${JSON.stringify(meta, null, 2)}\n`);
+				index.workspaces[id] = meta;
+				try {
+					await writeIndex(index);
+				} catch (error) {
+					await fs.remove(workspaceMetaPathOf(dir, id)).catch(() => void 0);
+					throw error;
+				}
+				return meta;
+			});
+		},
+		async get(rootSessionId) {
+			return getMeta(rootSessionId);
+		},
+		async list() {
+			const index = await readIndex();
+			const rows = [];
+			for (const entry of Object.values(index.workspaces)) {
+				const meta = await readMeta(entry.projectDir, entry.rootSessionId);
+				rows.push(meta ?? entry);
+			}
+			rows.sort((a, b) => a.createdAt - b.createdAt || (a.rootSessionId < b.rootSessionId ? -1 : a.rootSessionId > b.rootSessionId ? 1 : 0));
+			return rows;
+		},
+		async readContext(rootSessionId) {
+			const meta = await getMeta(rootSessionId);
+			return (await readContextFile(meta.projectDir, meta.rootSessionId)).text;
+		},
+		async updateContext(rootSessionId, content, guard) {
+			const id = validateRootSessionId(rootSessionId);
+			if (typeof content !== "string") throw new SocietyError("INVALID_INPUT", "content 必须是字符串");
+			if (content.length > CONTEXT_MAX) throw new SocietyError("INVALID_INPUT", `content 超过 ${CONTEXT_MAX} 个字符`);
+			return enqueue(async () => {
+				const meta = await getMeta(id);
+				const current = await readContextFile(meta.projectDir, meta.rootSessionId);
+				await guard?.(meta, current.text);
+				if (content === current.text) return meta;
+				const next = {
+					...meta,
+					contextVersion: meta.contextVersion + 1
+				};
+				const contextPath = contextPathOf(meta.projectDir, meta.rootSessionId);
+				await atomicWrite(fs, contextPath, content);
+				try {
+					await atomicWrite(fs, workspaceMetaPathOf(meta.projectDir, meta.rootSessionId), `${JSON.stringify(next, null, 2)}\n`);
+				} catch (error) {
+					await (current.exists ? atomicWrite(fs, contextPath, current.text).catch(() => void 0) : fs.remove(contextPath).catch(() => void 0));
+					throw error;
+				}
+				return next;
+			});
+		},
+		async sharedContext(rootSessionId) {
+			const meta = await getMeta(rootSessionId);
+			const key = `${meta.rootSessionId}@${meta.contextVersion}`;
+			const cached = contextCache.get(key);
+			if (cached !== void 0) {
+				remember(key, cached);
+				return {
+					contextVersion: meta.contextVersion,
+					text: cached
+				};
+			}
+			const body = (await readContextFile(meta.projectDir, meta.rootSessionId)).text;
+			let text;
+			try {
+				text = render(meta, body === "" ? void 0 : body);
+			} catch (error) {
+				throw new SocietyError("IO_ERROR", `渲染公共段失败: ${messageOf$1(error)}`, { cause: error });
+			}
+			remember(key, text);
+			return {
+				contextVersion: meta.contextVersion,
+				text
+			};
+		}
+	};
+}
+
+//#endregion
+//#region src/society/team-registry.ts
+const TEAM_FILE = "team.json";
+const MEMBERS_INDEX_FILE = "members-index.json";
+const ROLE_NAME_MAX = 64;
+const ROLE_DESCRIPTION_MAX = 500;
+const ROLE_PROMPT_MAX = 1e5;
+const ROLE_KEY_MAX = 64;
+const SESSION_ID_MAX = 160;
+const REASON_MAX = 500;
+const ROLE_KEY_PATTERN = /^[\p{L}\p{N}_-]{1,64}$/u;
+const CHILD_ID_PATTERN = /^[\p{L}\p{N}_-]{1,160}$/u;
+/** childId 里的根会话短前缀：去掉开头的 session- 与所有非字母数字字符，取前 8 位小写。 */
+function rootShortId(rootSessionId) {
+	const compact = rootSessionId.replace(/^session[-_]?/i, "").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+	return (compact === "" ? "root" : compact).slice(0, 8);
+}
+/** 角色键：优先 roleId，没有就由角色名派生；只留字母数字下划线连字符，限长 64。 */
+function roleKeyOf(role) {
+	const cleaned = (role.roleId !== void 0 && role.roleId !== "" ? role.roleId : deriveRoleId(role.name)).replace(/[^\p{L}\p{N}_-]/gu, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "").slice(0, ROLE_KEY_MAX).replace(/-+$/g, "");
+	return cleaned === "" ? "role" : cleaned;
+}
+/** childId 格式：s<rootShortId>-<roleKey>-<seq>。 */
+function formatChildId(rootSessionId, roleKey, seq) {
+	return `s${rootShortId(rootSessionId)}-${roleKey}-${seq}`;
+}
+/** 分片路径：<projectDir>/.agent-society/<rootSessionId>/.meta/team.json。 */
+function teamShardPathOf(projectDir, rootSessionId) {
+	return join(metaDirOf(projectDir, rootSessionId), TEAM_FILE);
+}
+function parseRoleSnapshot(path, value) {
+	const row = value;
+	if (!(row !== null && typeof row === "object" && !Array.isArray(row) && (row.roleId === void 0 || typeof row.roleId === "string" && row.roleId !== "") && typeof row.name === "string" && row.name !== "" && typeof row.description === "string" && typeof row.promptBody === "string")) throw new SocietyError("CORRUPT_RECORD", `成员角色快照字段不完整或类型不对: ${path}`);
+	const role = {
+		name: row.name,
+		description: row.description,
+		promptBody: row.promptBody
+	};
+	if (typeof row.roleId === "string") role.roleId = row.roleId;
+	return role;
+}
+function parseBinding(path, value) {
+	const row = value;
+	const phase = row?.phase;
+	if (!(row !== null && typeof row === "object" && !Array.isArray(row) && typeof row.childId === "string" && CHILD_ID_PATTERN.test(row.childId) && typeof row.rootSessionId === "string" && row.rootSessionId !== "" && typeof row.projectDir === "string" && row.projectDir !== "" && (phase === "reserved" || phase === "active" || phase === "retired") && typeof row.seq === "number" && Number.isInteger(row.seq) && row.seq >= 1 && typeof row.createdAt === "number" && Number.isFinite(row.createdAt) && (row.retiredAt === void 0 || typeof row.retiredAt === "number" && Number.isFinite(row.retiredAt)) && (row.retiredReason === void 0 || typeof row.retiredReason === "string") && (row.sourceMemberId === void 0 || typeof row.sourceMemberId === "string" && row.sourceMemberId !== ""))) throw new SocietyError("CORRUPT_RECORD", `成员绑定字段不完整或类型不对: ${path}`);
+	const binding = {
+		childId: row.childId,
+		rootSessionId: row.rootSessionId,
+		projectDir: row.projectDir,
+		role: parseRoleSnapshot(path, row.role),
+		phase,
+		seq: row.seq,
+		createdAt: row.createdAt
+	};
+	if (typeof row.retiredAt === "number") binding.retiredAt = row.retiredAt;
+	if (typeof row.retiredReason === "string") binding.retiredReason = row.retiredReason;
+	if (typeof row.sourceMemberId === "string") binding.sourceMemberId = row.sourceMemberId;
+	return binding;
+}
+function parseMembers(path, raw) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `成员表缺对象: ${path}`);
+	const members = {};
+	for (const [key, row] of Object.entries(raw)) {
+		const binding = parseBinding(path, row);
+		if (binding.childId !== key) throw new SocietyError("CORRUPT_RECORD", `成员表的键与 childId 不一致: ${path}`);
+		members[key] = binding;
+	}
+	return members;
+}
+function parseSequences(path, raw) {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `团队分片缺 sequences 对象: ${path}`);
+	const sequences = {};
+	for (const [key, seq] of Object.entries(raw)) {
+		if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) throw new SocietyError("CORRUPT_RECORD", `成员序号不是非负整数: ${path}`);
+		sequences[key] = seq;
+	}
+	return sequences;
+}
+function validateRoleInput(role) {
+	if (role === null || typeof role !== "object" || Array.isArray(role)) throw new SocietyError("INVALID_INPUT", "role 必须是角色快照对象");
+	const input = role;
+	const name$1 = requireText(input.name, "role.name", ROLE_NAME_MAX);
+	if (/[\u0000-\u001f]/.test(name$1)) throw new SocietyError("INVALID_INPUT", "role.name 不能含控制字符");
+	if (typeof input.description !== "string") throw new SocietyError("INVALID_INPUT", "role.description 必须是字符串");
+	const description = input.description.trim();
+	if (description.length > ROLE_DESCRIPTION_MAX) throw new SocietyError("INVALID_INPUT", `role.description 超过 ${ROLE_DESCRIPTION_MAX} 个字符`);
+	const snapshot$1 = {
+		name: name$1,
+		description,
+		promptBody: requireText(input.promptBody, "role.promptBody", ROLE_PROMPT_MAX)
+	};
+	if (input.roleId !== void 0) snapshot$1.roleId = requireText(input.roleId, "role.roleId", 128);
+	return snapshot$1;
+}
+function optionalSessionId(value, field) {
+	if (value === void 0) return void 0;
+	if (typeof value !== "string" || value === "" || value.length > SESSION_ID_MAX) throw new SocietyError("INVALID_INPUT", `${field} 必须是不超过 ${SESSION_ID_MAX} 个字符的非空字符串`);
+	return value;
+}
+function validateChildIdKey(childId) {
+	if (typeof childId !== "string" || childId === "") throw new SocietyError("INVALID_INPUT", "childId 不能为空");
+	return childId;
+}
+function cloneShard(shard) {
+	return JSON.parse(JSON.stringify(shard));
+}
+function sortBindings(rows) {
+	return rows.sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq || (a.childId < b.childId ? -1 : a.childId > b.childId ? 1 : 0));
+}
+function createTeamRegistry(dataDir, deps = {}) {
+	const fs = deps.fs ?? nodeFs();
+	const now = deps.now ?? (() => Date.now());
+	const enqueue = deps.queue ?? createWriteQueue();
+	const indexPath = join(dataDir, MEMBERS_INDEX_FILE);
+	const readIndex = async () => {
+		const parsed = await readJsonFile(fs, indexPath, "成员索引");
+		if (parsed === void 0) return { members: {} };
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SocietyError("CORRUPT_RECORD", `成员索引不是对象: ${indexPath}`);
+		const raw = parsed.members;
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new SocietyError("CORRUPT_RECORD", `成员索引缺 members 对象: ${indexPath}`);
+		return { members: parseMembers(indexPath, raw) };
+	};
+	const writeIndex = (index) => atomicWrite(fs, indexPath, `${JSON.stringify(index, null, 2)}\n`);
+	const readShard = async (projectDir, rootSessionId) => {
+		const path = teamShardPathOf(projectDir, rootSessionId);
+		const parsed = await readJsonFile(fs, path, "团队名册");
+		if (parsed === void 0) return {
+			rootSessionId,
+			projectDir,
+			sequences: {},
+			members: {}
+		};
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SocietyError("CORRUPT_RECORD", `团队名册不是对象: ${path}`);
+		const raw = parsed;
+		if (typeof raw.rootSessionId !== "string" || raw.rootSessionId !== rootSessionId) throw new SocietyError("CORRUPT_RECORD", `团队名册的 rootSessionId 与路径不一致: ${path}`);
+		if (typeof raw.projectDir !== "string" || raw.projectDir !== projectDir) throw new SocietyError("CORRUPT_RECORD", `团队名册的 projectDir 与路径不一致: ${path}`);
+		return {
+			rootSessionId,
+			projectDir,
+			sequences: parseSequences(path, raw.sequences),
+			members: parseMembers(path, raw.members)
+		};
+	};
+	const writeShard = (shard) => atomicWrite(fs, teamShardPathOf(shard.projectDir, shard.rootSessionId), `${JSON.stringify(shard, null, 2)}\n`);
+	/**
+	* 先写分片再写索引；索引写失败时把分片回滚到 snapshot 再抛出原错误。
+	* 回滚本身失败不掩盖原错误（原错误优先）。
+	*/
+	const commit = async (shard, index, snapshot$1) => {
+		await writeShard(shard);
+		try {
+			await writeIndex(index);
+		} catch (error) {
+			await writeShard(snapshot$1).catch(() => void 0);
+			throw error;
+		}
+	};
+	const listByWorkspace = async (rootSessionId) => {
+		const id = validateRootSessionId(rootSessionId);
+		const index = await readIndex();
+		const indexed = [];
+		for (const row of Object.values(index.members)) if (row.rootSessionId === id) indexed.push(row);
+		if (indexed.length === 0) return [];
+		const projectDir = indexed[0].projectDir;
+		const shard = await readShard(projectDir, id);
+		const rows = /* @__PURE__ */ new Map();
+		for (const childId of Object.keys(shard.members)) {
+			const live = index.members[childId];
+			if (live !== void 0 && live.rootSessionId === id) rows.set(childId, live);
+		}
+		for (const row of indexed) if (!rows.has(row.childId)) rows.set(row.childId, row);
+		return sortBindings([...rows.values()]);
+	};
+	return {
+		async reserve(input, guard) {
+			const rootSessionId = validateRootSessionId(input.rootSessionId);
+			const projectDir = validateProjectDir(input.projectDir);
+			const role = validateRoleInput(input.role);
+			const roleKey = input.roleKey === void 0 ? roleKeyOf(role) : requireText(input.roleKey, "roleKey", ROLE_KEY_MAX);
+			if (!ROLE_KEY_PATTERN.test(roleKey)) throw new SocietyError("INVALID_INPUT", `roleKey 只能含字母数字下划线连字符: ${roleKey}`);
+			const sourceMemberId = optionalSessionId(input.sourceMemberId, "sourceMemberId");
+			return enqueue(async () => {
+				const [index, shard] = await Promise.all([readIndex(), readShard(projectDir, rootSessionId)]);
+				await guard?.();
+				let seq = (shard.sequences[roleKey] ?? 0) + 1;
+				let childId = formatChildId(rootSessionId, roleKey, seq);
+				while (index.members[childId] !== void 0 || shard.members[childId] !== void 0) {
+					seq += 1;
+					childId = formatChildId(rootSessionId, roleKey, seq);
+				}
+				const binding = {
+					childId,
+					rootSessionId,
+					projectDir,
+					role: { ...role },
+					phase: "reserved",
+					seq,
+					createdAt: now()
+				};
+				if (sourceMemberId !== void 0) binding.sourceMemberId = sourceMemberId;
+				shard.sequences[roleKey] = seq;
+				shard.members[childId] = binding;
+				index.members[childId] = binding;
+				const rollback = cloneShard(shard);
+				delete rollback.members[childId];
+				await commit(shard, index, rollback);
+				return binding;
+			});
+		},
+		async markStarted(childId) {
+			const id = validateChildIdKey(childId);
+			return enqueue(async () => {
+				const index = await readIndex();
+				const row = index.members[id];
+				if (row === void 0) throw new SocietyError("NOT_FOUND", `成员不存在: ${id}`);
+				if (row.phase === "active") return row;
+				if (row.phase === "retired") throw new SocietyError("CONFLICT", `成员已下线，不能重新启动: ${id}`);
+				const shard = await readShard(row.projectDir, row.rootSessionId);
+				const snapshot$1 = cloneShard(shard);
+				const started = {
+					...row,
+					phase: "active"
+				};
+				shard.members[id] = started;
+				index.members[id] = started;
+				await commit(shard, index, snapshot$1);
+				return started;
+			});
+		},
+		async release(childId) {
+			const id = validateChildIdKey(childId);
+			return enqueue(async () => {
+				const index = await readIndex();
+				const row = index.members[id];
+				if (row === void 0) return false;
+				if (row.phase !== "reserved") throw new SocietyError("CONFLICT", `只有预留中的成员可以撤销，当前阶段 ${row.phase}: ${id}`);
+				const shard = await readShard(row.projectDir, row.rootSessionId);
+				const snapshot$1 = cloneShard(shard);
+				delete index.members[id];
+				delete shard.members[id];
+				await commit(shard, index, snapshot$1);
+				return true;
+			});
+		},
+		async retire(childId, reason, guard) {
+			const id = validateChildIdKey(childId);
+			let retiredReason;
+			if (reason !== void 0) {
+				if (typeof reason !== "string") throw new SocietyError("INVALID_INPUT", "reason 必须是字符串");
+				const trimmed = reason.trim();
+				if (trimmed.length > REASON_MAX) throw new SocietyError("INVALID_INPUT", `reason 超过 ${REASON_MAX} 个字符`);
+				retiredReason = trimmed === "" ? void 0 : trimmed;
+			}
+			return enqueue(async () => {
+				const index = await readIndex();
+				const row = index.members[id];
+				if (row === void 0) throw new SocietyError("NOT_FOUND", `成员不存在: ${id}`);
+				if (row.phase === "retired") return row;
+				await guard?.(row);
+				const shard = await readShard(row.projectDir, row.rootSessionId);
+				const snapshot$1 = cloneShard(shard);
+				const retired = {
+					...row,
+					phase: "retired",
+					retiredAt: now()
+				};
+				if (retiredReason !== void 0) retired.retiredReason = retiredReason;
+				shard.members[id] = retired;
+				index.members[id] = retired;
+				await commit(shard, index, snapshot$1);
+				return retired;
+			});
+		},
+		async get(childId) {
+			if (typeof childId !== "string" || childId === "") return void 0;
+			return (await readIndex()).members[childId];
+		},
+		async listByWorkspace(rootSessionId) {
+			return listByWorkspace(rootSessionId);
+		},
+		async listActiveByWorkspace(rootSessionId) {
+			return (await listByWorkspace(rootSessionId)).filter((row) => row.phase === "active");
+		},
+		async listAll() {
+			return sortBindings(Object.values((await readIndex()).members));
 		}
 	};
 }
@@ -4414,7 +3876,10 @@ function createSessionLifecycle(deps) {
 /** 插件名：必须恰好等于包名（裸包名行同时是宿主根服务行）。 */
 const name = "@goodjin2/dsh-agent-society";
 const inject = [];
-const Config = Schema.object({ dataDir: Schema.string().default("") });
+const Config = Schema.object({
+	dataDir: Schema.string().default(""),
+	projectDir: Schema.string().default("")
+});
 function isSubagentsFace(value) {
 	const face = value;
 	return face !== null && face !== void 0 && typeof face.startActivation === "function" && typeof face.sendMessage === "function";
@@ -4426,70 +3891,62 @@ function isSessionQueryFace(value) {
 function messageOf(error) {
 	return error instanceof Error ? error.message : String(error);
 }
+/** 清空在线 Root 句柄表。SessionLifecycle 目前未声明 clearRootHandles（句柄表随实例回收），
+*  有这个方法就调，没有就跳过——卸载纪律：不给下一个 apply 留活引用。 */
+function dropRootHandles(lifecycle) {
+	const candidate = lifecycle;
+	try {
+		candidate.clearRootHandles?.();
+	} catch (error) {
+		console.warn(`[dsh-agent-society] 清空 Root 句柄表失败: ${messageOf(error)}`);
+	}
+}
 function apply(ctx, rawConfig) {
 	const config = rawConfig ?? {};
 	const dataDir = typeof config.dataDir === "string" && config.dataDir.trim() !== "" ? config.dataDir.trim() : join(homedir(), ".dsh", "agent-society");
-	const ledgerDeps = {};
-	const tasks = createTaskLedger(dataDir, ledgerDeps);
+	const defaultProjectDir = typeof config.projectDir === "string" ? config.projectDir.trim() : "";
 	const identityQueue = createWriteQueue();
 	const roles = createRoleStore(dataDir, { queue: identityQueue });
-	const agents = createAgentRegistry(dataDir, { queue: identityQueue });
-	const artifacts = createArtifactStore(dataDir, { ledger: tasks });
-	const board = createBoardStore({
-		dataDir,
-		ledger: tasks
-	});
-	ledgerDeps.board = board;
-	const rootGuidance = loadRootGuidance(nodeFs(), dataDir);
+	const workspaces = createWorkspaceStore(dataDir, { queue: identityQueue });
+	const team = createTeamRegistry(dataDir, { queue: identityQueue });
 	let subagentsFace;
 	let sessionQueryFace;
+	const lifecycle = createSessionLifecycle({
+		subagents: () => {
+			if (subagentsFace !== void 0) return subagentsFace;
+			let live;
+			try {
+				live = ctx.get?.("subagents");
+			} catch {
+				live = void 0;
+			}
+			if (isSubagentsFace(live)) {
+				subagentsFace = live;
+				return live;
+			}
+		},
+		sessionQuery: () => {
+			if (sessionQueryFace !== void 0) return sessionQueryFace;
+			let live;
+			try {
+				live = ctx.get?.("sessionQuery");
+			} catch {
+				live = void 0;
+			}
+			if (isSessionQueryFace(live)) {
+				sessionQueryFace = live;
+				return live;
+			}
+		}
+	});
 	const service = {
 		dataDir,
-		tasks,
+		workspaces,
+		team,
 		roles,
-		agents,
-		artifacts,
-		board,
-		lifecycle: createSessionLifecycle({
-			subagents: () => {
-				if (subagentsFace !== void 0) return subagentsFace;
-				let live;
-				try {
-					live = ctx.get?.("subagents");
-				} catch {
-					live = void 0;
-				}
-				if (isSubagentsFace(live)) {
-					subagentsFace = live;
-					return live;
-				}
-			},
-			sessionQuery: () => {
-				if (sessionQueryFace !== void 0) return sessionQueryFace;
-				let live;
-				try {
-					live = ctx.get?.("sessionQuery");
-				} catch {
-					live = void 0;
-				}
-				if (isSessionQueryFace(live)) {
-					sessionQueryFace = live;
-					return live;
-				}
-			}
-		}),
-		get rootGuidance() {
-			return loadedGuidance;
-		}
+		lifecycle,
+		defaultProjectDir
 	};
-	let loadedGuidance = ROOT_GUIDANCE;
-	rootGuidance.then((text) => {
-		loadedGuidance = text;
-	}, (error) => console.warn(`[dsh-agent-society] 读取 ${ROOT_PRESET_FILE} 失败，用内置指引: ${messageOf(error)}`));
-	artifacts.reconcile().then(({ attached, missing, removedTemp }) => {
-		if (attached.length === 0 && missing.length === 0 && removedTemp.length === 0) return;
-		console.warn(`[dsh-agent-society] 产物启动对账：补登记 ${attached.join("、") || "无"}；登记了但文件不在 ${missing.join("、") || "无"}；清掉残留临时文件 ${removedTemp.length} 个`);
-	}, (error) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`));
 	const ctxAny = ctx;
 	const globalRoot = ctxAny[Symbol.for("cordis.root")];
 	const staticRoot = Context.root;
@@ -4530,6 +3987,7 @@ function apply(ctx, rawConfig) {
 		} catch (error) {
 			console.warn(`[dsh-agent-society] 释放注入 fiber 失败: ${messageOf(error)}`);
 		}
+		dropRootHandles(lifecycle);
 		try {
 			disposeService();
 		} catch (error) {

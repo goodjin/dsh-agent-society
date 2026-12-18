@@ -1,47 +1,25 @@
 /**
  * SessionLifecycle：全插件唯一调用宿主子代理服务与会话查询服务的地方。
  *
- * 【纪律 · 铁律③ 系统层零按会话注入】
- * 本插件不向 ctx.systemPrompt.context（或任何系统提示词通道）注入任何内容。
- * 原因：按会话注入会让同一任务成员的 prompt 前缀各不相同，缓存前缀被打断。
- * 角色职责只进 user prompt 的个体段（见 prompt.ts），公共段在个体段之前保持逐字节一致。
- * 后续任何人想「顺手把职责塞进系统提示词」，请先读这一段：不要加回去。
- *
- * 宿主契约（0.3.0-rc.2 源码核对）：
- *   ctx.subagents.startActivation({ provider:'spawn'|'fork', label, parent, prompt:[{type:'text',text}],
- *     childId, maxDepth?, agentPreset?, agentOptions?, signal, delivery:'parent' }) → { childId, result? }
- *   ctx.subagents.sendMessage(sender, childId, [{type:'text',text}], { signal }) → messageId
- *   ctx.sessionQuery.readSurface(sessionId) → { session, inheritedEventCount, capturedThroughSeq, events }
- *
- * 【label 必传】宿主给 continuable 子会话记 `subagent/descriptor` 档案时，label 必须是字符串：
- *   缺了或不是字符串，档案数据不可 JSON 序列化，startActivation 直接抛
- *   「session event "subagent/descriptor" carries non-JSON-serializable data」，成员永远起不来。
- *   （M1 实机验收踩过；单测的假宿主也要校验这个字段，见 tests/helpers/harness.ts。）
- *
- * 【fork 不带 agentPreset】fork 后端 inheritsParentContext=true、capabilities.agentPreset=false：
- *   启动请求里只要出现 agentPreset，宿主 assertCapabilities 直接抛 UNSUPPORTED_CAPABILITY。
- *   所以 mode='fork' 时本边界把顶层 agentPreset 与 agentOptions.agentPreset 一并去掉，
- *   并在返回值 ignored 里列出被忽略的项（不静默丢）。
- *
- * 宿主服务用取用器形式传入：调用时才取，宿主服务晚到也能用；取不到就明确拒绝。
+ * 本模块不向 ctx.systemPrompt.context 或任何系统提示词通道注入内容。
+ * 公共段与个体段只进 user prompt（见 prompt.ts），避免按会话变化的信息打断缓存前缀。
  */
 
 import { messageOf, requireText } from './fs.ts'
 import { SocietyError } from './types.ts'
 
-/** 宿主子代理服务的窄面（只声明我们用到的两个方法）。 */
+/** 宿主子代理服务的窄面；interrupt / drainChildren 在旧宿主上可以缺失。 */
 export interface SubagentsFace {
   startActivation(spec: {
-    provider: 'spawn' | 'fork'
+    provider: 'spawn'
     /** 子会话的短标签，宿主写进子会话档案（必须是字符串）。 */
     label: string
     parent: unknown
     prompt: Array<{ type: 'text'; text: string }>
     childId: string
-    maxDepth?: number
-    agentPreset?: unknown
-    agentOptions?: Record<string, unknown>
-    signal?: AbortSignal
+    cwd?: string
+    agentPreset?: string
+    signal: AbortSignal
     delivery: 'parent'
   }): Promise<{ childId: string; result?: Promise<unknown> }>
   sendMessage(
@@ -50,9 +28,11 @@ export interface SubagentsFace {
     content: Array<{ type: 'text'; text: string }>,
     options: { signal: AbortSignal },
   ): Promise<string>
+  interrupt?(targetSessionId: string, authority: { kind: 'ancestor'; agent: unknown }): void | Promise<void>
+  drainChildren?(parent: unknown, childIds: readonly string[]): void | Promise<void>
 }
 
-/** 宿主会话查询服务的窄面（只声明 readSurface）。 */
+/** 宿主会话查询服务的窄面（只声明 readSurface，供 clone 使用）。 */
 export interface SessionQueryFace {
   readSurface(sessionId: string): Promise<{ events: unknown[] }>
 }
@@ -64,41 +44,62 @@ export interface SurfaceEvent {
   data: unknown
 }
 
-/** 组队方式：spawn（默认新会话）、fork（继承调用会话的上下文）。clone 走 spawn。 */
-export type ActivationMode = 'spawn' | 'fork'
-
 export interface StartActivationInput {
   /** 调用方会话（工具执行上下文的 exec.agent）。 */
   parent: unknown
   /** 拼好的启动 prompt（公共段 + 个体段）。 */
   prompt: string
-  /** 子会话短标签（`角色名·任务 ID`），随启动请求顶层传给宿主。 */
+  /** 子会话短标签，随启动请求顶层传给宿主。 */
   label: string
-  /** 预分配好的 childId：顶层传，宿主另有 DUPLICATE_CHILD 兜底。 */
+  /** 预分配好的 childId。 */
   childId: string
-  /** 组队方式；默认 spawn。 */
-  mode?: ActivationMode
-  /** 透传项：M2.5 工具不设置，保留给后续里程碑。 */
-  maxDepth?: number
-  /** 预设：只 spawn 模式透传；fork 模式忽略并记入 ignored。 */
-  agentPreset?: unknown
-  agentOptions?: Record<string, unknown>
+  /** 子会话初始工作目录；v2 传项目根目录。 */
+  cwd?: string
+  /** v2 成员预设；固定使用 spawn，因此可以独立于 Root 预设。 */
+  agentPreset?: string
   signal?: AbortSignal
 }
 
 export interface SendMessageInput {
   sender: unknown
-  childId: string
+  targetId: string
   content: string
   signal?: AbortSignal
 }
 
+export interface RelayMemberMessageInput {
+  rootSessionId: string
+  targetChildId: string
+  content: string
+  signal?: AbortSignal
+}
+
+export interface RetireMemberInput {
+  parent: unknown
+  childId: string
+}
+
+export interface RetireMemberResult {
+  interrupted: boolean
+  drained: boolean
+  warnings: string[]
+}
+
 export interface SessionLifecycle {
-  /** 启动成员会话；fork 模式下被忽略的 preset 参数列在 ignored 里（没有则不带该字段）。 */
-  startActivation(input: StartActivationInput): Promise<{ childId: string; ignored?: string[] }>
+  /** 启动成员会话；v2 只使用 spawn，clone 也走 spawn。 */
+  startActivation(input: StartActivationInput): Promise<{ childId: string }>
   sendMessage(input: SendMessageInput): Promise<{ messageId: string }>
-  /** 读某个会话当前的表面事件（在线优先，否则持久化；不唤醒对方）。clone 选段用。 */
+  /** 读某个会话当前的表面事件（在线优先，否则持久化；不唤醒对方）。 */
   readSurface(input: { sessionId: string }): Promise<{ events: SurfaceEvent[] }>
+  /** 登记某工作空间当前在线的 Root 会话句柄，供成员互聊代转。 */
+  registerRootHandle(rootSessionId: string, agent: unknown): void
+  getRootHandle(rootSessionId: string): unknown | undefined
+  /** 清空在线 Root 句柄；根服务卸载时调用，释放引用。 */
+  clearRootHandles(): void
+  /** 以在线 Root 句柄作为 sender，绕过宿主兄弟邻接限制投递成员消息。 */
+  relayMemberMessage(input: RelayMemberMessageInput): Promise<{ messageId: string }>
+  /** 中断并释放成员；宿主缺少可选方法时返回 warnings，不抛错、不回滚。 */
+  retireMember(input: RetireMemberInput): Promise<RetireMemberResult>
 }
 
 export interface SessionLifecycleDeps {
@@ -109,6 +110,8 @@ export interface SessionLifecycleDeps {
 }
 
 export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifecycle {
+  const rootHandles = new Map<string, unknown>()
+
   const requireHost = (): SubagentsFace => {
     const host = deps.subagents()
     if (host === undefined || typeof host.startActivation !== 'function' || typeof host.sendMessage !== 'function') {
@@ -125,87 +128,73 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
     return host
   }
 
+  const sendMessage = async (input: SendMessageInput): Promise<{ messageId: string }> => {
+    const host = requireHost()
+    let messageId: unknown
+    try {
+      messageId = await host.sendMessage(
+        input.sender,
+        input.targetId,
+        [{ type: 'text', text: input.content }],
+        { signal: input.signal ?? new AbortController().signal },
+      )
+    } catch (error) {
+      throw new SocietyError('HOST_ERROR', `向会话 ${input.targetId} 投消息失败：${messageOf(error)}`, { cause: error })
+    }
+    return { messageId: typeof messageId === 'string' ? messageId : String(messageId) }
+  }
+
   return {
     async startActivation(input) {
-      // 先守住输入边界：label 不是字符串时宿主会在写档案那一步炸，这里直接拒绝，不碰宿主。
+      // label 不是字符串时宿主会在写档案那一步失败，这里在碰宿主之前拒绝。
       const label = requireText(input.label, 'label', 200)
-      const mode = input.mode ?? 'spawn'
-      if (mode !== 'spawn' && mode !== 'fork') {
-        throw new SocietyError('INVALID_INPUT', `未知组队方式: ${String(mode)}`)
-      }
-      // fork 继承父会话的预设：请求里不能带 preset，带了宿主会拒。这里主动去掉并如实报告。
-      const ignored: string[] = []
-      let agentPreset = input.agentPreset
-      let agentOptions = input.agentOptions
-      if (mode === 'fork') {
-        if (agentPreset !== undefined) {
-          ignored.push('agentPreset')
-          agentPreset = undefined
-        }
-        if (agentOptions !== undefined && Object.hasOwn(agentOptions, 'agentPreset')) {
-          const rest: Record<string, unknown> = { ...agentOptions }
-          delete rest.agentPreset
-          agentOptions = rest
-          ignored.push('agentOptions.agentPreset')
-        }
-      }
+      const childId = requireText(input.childId, 'childId', 200)
+      const cwd = input.cwd === undefined ? undefined : requireText(input.cwd, 'cwd', 1024)
+      const agentPreset =
+        input.agentPreset === undefined ? undefined : requireText(input.agentPreset, 'agentPreset', 200)
       const host = requireHost()
       let receipt: { childId: string; result?: Promise<unknown> }
       try {
         receipt = await host.startActivation({
-          provider: mode,
+          provider: 'spawn',
           label,
           parent: input.parent,
           prompt: [{ type: 'text', text: input.prompt }],
-          childId: input.childId,
-          ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+          childId,
+          ...(cwd === undefined ? {} : { cwd }),
           ...(agentPreset === undefined ? {} : { agentPreset }),
-          ...(agentOptions === undefined ? {} : { agentOptions }),
           signal: input.signal ?? new AbortController().signal,
           delivery: 'parent',
         })
       } catch (error) {
-        throw new SocietyError('HOST_ERROR', `启动成员会话失败（childId=${input.childId}）：${messageOf(error)}`, {
+        throw new SocietyError('HOST_ERROR', `启动成员会话失败（childId=${childId}）：${messageOf(error)}`, {
           cause: error,
         })
       }
+
       // 回执里的 childId 必须就是预分配的那个，否则绑定会指向错的会话。
       const echoed = (receipt as { childId?: unknown } | null | undefined)?.childId
-      if (echoed !== input.childId) {
+      if (echoed !== childId) {
         throw new SocietyError(
           'HOST_ERROR',
-          `宿主回执的 childId 与预分配不一致（预分配 ${input.childId}，回执 ${String(echoed)}）`,
+          `宿主回执的 childId 与预分配不一致（预分配 ${childId}，回执 ${String(echoed)}）`,
         )
       }
       // 子会话最终结果不由本插件消费（delivery:'parent' 由宿主通知父会话），
       // 但要接住 rejection，避免未处理的 rejection 影响宿主进程。
       receipt.result?.catch((error: unknown) => {
-        console.warn(`[dsh-agent-society] 成员会话 ${input.childId} 结束时报错: ${messageOf(error)}`)
+        console.warn(`[dsh-agent-society] 成员会话 ${childId} 结束时报错: ${messageOf(error)}`)
       })
-      return { childId: input.childId, ...(ignored.length > 0 ? { ignored } : {}) }
+      return { childId }
     },
 
-    async sendMessage(input) {
-      const host = requireHost()
-      let messageId: unknown
-      try {
-        messageId = await host.sendMessage(
-          input.sender,
-          input.childId,
-          [{ type: 'text', text: input.content }],
-          { signal: input.signal ?? new AbortController().signal },
-        )
-      } catch (error) {
-        throw new SocietyError('HOST_ERROR', `向成员 ${input.childId} 投消息失败：${messageOf(error)}`, { cause: error })
-      }
-      return { messageId: typeof messageId === 'string' ? messageId : String(messageId) }
-    },
+    sendMessage,
 
     async readSurface(input) {
       const host = requireSessionQuery()
       let raw: unknown
       try {
-        // 方法调用（不拆出来单调），宿主实现里用 this。
+        // 方法调用（不拆出来单调），宿主实现里可能用 this。
         raw = await host.readSurface(input.sessionId)
       } catch (error) {
         throw new SocietyError('HOST_ERROR', `读取会话 ${input.sessionId} 的上下文失败：${messageOf(error)}`, {
@@ -225,6 +214,58 @@ export function createSessionLifecycle(deps: SessionLifecycleDeps): SessionLifec
         surface.push({ seq: event.seq, type: event.type, data: event.data })
       }
       return { events: surface }
+    },
+
+    registerRootHandle(rootSessionId, agent) {
+      rootHandles.set(requireText(rootSessionId, 'rootSessionId', 200), agent)
+    },
+
+    getRootHandle(rootSessionId) {
+      return rootHandles.get(rootSessionId)
+    },
+
+    clearRootHandles() {
+      rootHandles.clear()
+    },
+
+    async relayMemberMessage(input) {
+      const rootAgent = rootHandles.get(input.rootSessionId)
+      if (rootAgent === undefined) {
+        throw new SocietyError('HOST_UNAVAILABLE', `工作空间 ${input.rootSessionId} 的 Root 会话当前不在线`)
+      }
+      return sendMessage({ sender: rootAgent, targetId: input.targetChildId, content: input.content, signal: input.signal })
+    },
+
+    async retireMember(input) {
+      const childId = requireText(input.childId, 'childId', 200)
+      const host = requireHost()
+      const warnings: string[] = []
+      let interrupted = false
+      let drained = false
+
+      if (typeof host.interrupt !== 'function') {
+        warnings.push(`宿主不支持 interrupt，成员 ${childId} 未能中断`)
+      } else {
+        try {
+          await host.interrupt(childId, { kind: 'ancestor', agent: input.parent })
+          interrupted = true
+        } catch (error) {
+          warnings.push(`中断成员 ${childId} 失败：${messageOf(error)}`)
+        }
+      }
+
+      if (typeof host.drainChildren !== 'function') {
+        warnings.push(`宿主不支持 drainChildren，成员 ${childId} 的执行句柄未能释放`)
+      } else {
+        try {
+          await host.drainChildren(input.parent, [childId])
+          drained = true
+        } catch (error) {
+          warnings.push(`释放成员 ${childId} 的执行句柄失败：${messageOf(error)}`)
+        }
+      }
+
+      return { interrupted, drained, warnings }
     },
   }
 }

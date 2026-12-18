@@ -1,10 +1,10 @@
 /**
  * 宿主根服务行入口（`@goodjin2/dsh-agent-society`）。
  *
- * 负责建六个模块的单实例并发布根服务 `agentSociety`（TaskLedger / RoleStore /
- * AgentRegistry / ArtifactStore / BoardStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
- * 本行不做按会话的事：没有系统提示词注入，没有监听。root 导演指引只在建任务那一刻
- * 随 society_create_task 的返回值注入（见 root-guidance.ts），不经过这里之外的任何通道。
+ * 负责建存储与生命周期的单实例并发布根服务 `agentSociety`
+ * （WorkspaceStore / TeamRegistry / RoleStore / SessionLifecycle），工具行与 UI 行都从它取同一份实例。
+ * 本行不做按会话的事：没有系统提示词注入，没有监听。公共段与个体段只进成员的 user prompt
+ * （见 prompt.ts），Root 侧不注入任何按会话变化的内容。
  */
 
 import { homedir } from 'node:os'
@@ -13,20 +13,17 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 
-import { createAgentRegistry } from './society/agent-registry.ts'
-import { createArtifactStore } from './society/artifact-store.ts'
-import { createBoardStore } from './society/board-store.ts'
-import { createWriteQueue, nodeFs } from './society/fs.ts'
+import { createWriteQueue } from './society/fs.ts'
 import { createRoleStore } from './society/role-store.ts'
-import { loadRootGuidance, ROOT_GUIDANCE, ROOT_PRESET_FILE } from './society/root-guidance.ts'
 import {
   createSessionLifecycle,
   type SessionLifecycle,
   type SessionQueryFace,
   type SubagentsFace,
 } from './society/session-lifecycle.ts'
-import { createTaskLedger } from './society/task-ledger.ts'
-import type { AgentRegistry, ArtifactStore, BoardStore, LedgerDeps, RoleStore, TaskLedger } from './society/types.ts'
+import { createTeamRegistry } from './society/team-registry.ts'
+import type { RoleStore, TeamRegistry, WorkspaceStore } from './society/types.ts'
+import { createWorkspaceStore } from './society/workspace-store.ts'
 
 /** 插件名：必须恰好等于包名（裸包名行同时是宿主根服务行）。 */
 export const name = '@goodjin2/dsh-agent-society'
@@ -36,19 +33,19 @@ export const inject = [] as const
 export const Config = Schema.object({
   /** 数据目录；留空则用 ~/.dsh/agent-society/ */
   dataDir: Schema.string().default(''),
+  /** 项目根目录兜底；调用方 agent 上拿不到 cwd/projectDir 时用这个（留空表示未配置）。 */
+  projectDir: Schema.string().default(''),
 })
 
 /** 根服务面：工具行与 UI 行经 inject 取到的是同一个对象。 */
 export interface AgentSocietyService {
   dataDir: string
-  tasks: TaskLedger
+  workspaces: WorkspaceStore
+  team: TeamRegistry
   roles: RoleStore
-  agents: AgentRegistry
-  artifacts: ArtifactStore
-  board: BoardStore
   lifecycle: SessionLifecycle
-  /** root 导演指引全文（建任务时随 create_task 返回值注入；来源见 root-guidance.ts）。 */
-  rootGuidance: string
+  /** 项目根目录兜底（行配置 projectDir）：agent 上拿不到 cwd/projectDir 时的默认项目根目录；空串表示未配置。 */
+  defaultProjectDir: string
 }
 
 interface EntryContext {
@@ -76,31 +73,35 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** 清空在线 Root 句柄表。SessionLifecycle 目前未声明 clearRootHandles（句柄表随实例回收），
+ *  有这个方法就调，没有就跳过——卸载纪律：不给下一个 apply 留活引用。 */
+function dropRootHandles(lifecycle: SessionLifecycle): void {
+  const candidate = lifecycle as unknown as { clearRootHandles?: () => void }
+  try {
+    candidate.clearRootHandles?.()
+  } catch (error) {
+    console.warn(`[dsh-agent-society] 清空 Root 句柄表失败: ${messageOf(error)}`)
+  }
+}
+
 export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
-  const config = (rawConfig ?? {}) as { dataDir?: unknown }
+  const config = (rawConfig ?? {}) as { dataDir?: unknown; projectDir?: unknown }
   const dataDir =
     typeof config.dataDir === 'string' && config.dataDir.trim() !== ''
       ? config.dataDir.trim()
       : join(homedir(), '.dsh', 'agent-society')
+  const defaultProjectDir = typeof config.projectDir === 'string' ? config.projectDir.trim() : ''
 
-  // 任务记录与看板互相要用到对方（公共段带看板摘要；改栏目要 bump 公共上下文版本）：
-  // 先建任务记录，建好看板后再把看板挂到任务记录的依赖上（调用时才读，不提前）。
-  const ledgerDeps: LedgerDeps = {}
-  const tasks = createTaskLedger(dataDir, ledgerDeps)
-  // 「删角色」与「预留成员绑定」必须互斥：两处共用同一个写队列，
-  // 否则一个删角色可以在预留写到一半时插进来，留下指向已删角色的绑定。
+  // 「删角色」与「预留成员绑定」必须互斥：两处共用同一个写队列（v2 成员绑定拷贝的是角色快照，
+  // 但共用队列仍是最稳的排他纪律）。工作空间元信息与成员名册同住
+  // <project>/.agent-society/<rootSessionId>/.meta/，也一并共用，跨文件写全部串行。
   const identityQueue = createWriteQueue()
   const roles = createRoleStore(dataDir, { queue: identityQueue })
-  const agents = createAgentRegistry(dataDir, { queue: identityQueue })
-  const artifacts = createArtifactStore(dataDir, { ledger: tasks })
-  const board = createBoardStore({ dataDir, ledger: tasks })
-  ledgerDeps.board = board
-  // root 导演指引：缺失种入内置默认、已存在永不覆盖、读失败用内置默认。加载只做一次；
-  // 用户改了盘上的文件要重开宿主才生效。
-  const rootGuidance = loadRootGuidance(nodeFs(), dataDir)
+  const workspaces = createWorkspaceStore(dataDir, { queue: identityQueue })
+  const team = createTeamRegistry(dataDir, { queue: identityQueue })
 
   // 宿主子代理服务：机会式依赖。行不声明 subagents（缺它时整行会停在待装载），
-  // 而是在调用时现取；取不到就让 create_agent / send_message 明确报 HOST_UNAVAILABLE。
+  // 而是在调用时现取；取不到就让组队 / 通信 / 下线明确报 HOST_UNAVAILABLE。
   let subagentsFace: SubagentsFace | undefined
   let sessionQueryFace: SessionQueryFace | undefined
   const lifecycle = createSessionLifecycle({
@@ -138,35 +139,12 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
 
   const service: AgentSocietyService = {
     dataDir,
-    tasks,
+    workspaces,
+    team,
     roles,
-    agents,
-    artifacts,
-    board,
     lifecycle,
-    get rootGuidance() {
-      return loadedGuidance
-    },
+    defaultProjectDir,
   }
-  let loadedGuidance: string = ROOT_GUIDANCE
-  void rootGuidance.then(
-    (text) => {
-      loadedGuidance = text
-    },
-    (error: unknown) => console.warn(`[dsh-agent-society] 读取 ${ROOT_PRESET_FILE} 失败，用内置指引: ${messageOf(error)}`),
-  )
-
-  // 启动对账：补登记「有文件、没登记」的产物（只增不减），顺手清崩溃残留的临时文件；失败只警告，不挡装载。
-  void artifacts.reconcile().then(
-    ({ attached, missing, removedTemp }) => {
-      if (attached.length === 0 && missing.length === 0 && removedTemp.length === 0) return
-      console.warn(
-        `[dsh-agent-society] 产物启动对账：补登记 ${attached.join('、') || '无'}；` +
-          `登记了但文件不在 ${missing.join('、') || '无'}；清掉残留临时文件 ${removedTemp.length} 个`,
-      )
-    },
-    (error: unknown) => console.warn(`[dsh-agent-society] 产物启动对账失败: ${messageOf(error)}`),
-  )
 
   // 服务必须发布到根作用域：预设内部行（tools / ui）经 isolate 解析服务，
   // 只有根级 provide 才能让子上下文看见。根上下文的取法跨 cordis 版本：
@@ -229,6 +207,7 @@ export function apply(ctx: EntryContext, rawConfig: unknown): () => void {
         console.warn(`[dsh-agent-society] 释放注入 fiber 失败: ${messageOf(error)}`)
       }
     }
+    dropRootHandles(lifecycle)
     try {
       disposeService()
     } catch (error) {

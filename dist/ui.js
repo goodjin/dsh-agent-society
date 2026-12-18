@@ -1,7 +1,3 @@
-import "node:path";
-import "node:fs/promises";
-import "node:crypto";
-
 //#region node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
@@ -907,52 +903,10 @@ var SocietyError = class extends Error {
 };
 
 //#endregion
-//#region src/society/prompt.ts
-/**
-* prompt 装配（纯函数，不碰文件系统）。
-*
-* 缓存友好的关键是分两段：
-*  - 公共段：同一任务的全部成员逐字节一致（任务说明 + 协作规则 + 领域宪章 + 上下文模板），
-*    放在最前面，让同一任务的成员共享同一段 prompt 前缀；
-*  - 个体段：每个成员不同（角色职责 + 本次交办），放在最后。
-*
-* 公共段里禁止出现任何「每个成员不同」或「每次渲染不同」的内容：
-* 时间戳、childId、序号、创建者会话 id 都不许进。
-*/
-/** 协作规则摘要：成员在任务里怎么配合。 */
-const COLLABORATION_RULES = [
-	"- 你只做自己职责内的事。需要别人做时，把需求说清楚交给派你的一方，不要替别人做决定。",
-	"- 产物写进任务说明里的工作区目录；不要改任务目录里的记录文件。",
-	"- 汇报先说结论，再说依据：做了什么、证据在哪、哪些没验证。卡住就报卡点，不空转。"
-].join("\n");
-/** 领域宪章（M1 占位常量）：Agent Society 的基本约定。 */
-const DOMAIN_CHARTER = ["本任务由 Agent Society 编排：一个任务由若干角色组成，每个成员是一个独立会话。", "成员各守职责，结论要可核对；不确定就说不确定，不把猜测写成事实。"].join("\n");
-
-//#endregion
-//#region src/society/artifact-store.ts
-/** 产物当前版本（版本链的最后一个；每次提交新版本都成为当前版本）。 */
-function currentVersionOf(artifact) {
-	return artifact.versions[artifact.versions.length - 1];
-}
-function projectArtifact(artifact) {
-	return {
-		artifactId: artifact.id,
-		taskId: artifact.taskId,
-		name: artifact.name,
-		category: artifact.category,
-		createdByAgentId: artifact.createdByAgentId,
-		status: currentVersionOf(artifact).status,
-		currentVersion: artifact.currentVersion,
-		versions: artifact.versions
-	};
-}
-
-//#endregion
 //#region src/society/routes.ts
-const SOCIETY_TASKS_PATH = "/agent-society/tasks";
+const SOCIETY_WORKSPACES_PATH = "/agent-society/workspaces";
+const SOCIETY_TEAM_PATH = "/agent-society/team";
 const SOCIETY_ROLES_PATH = "/agent-society/roles";
-const SOCIETY_AGENTS_PATH = "/agent-society/agents";
-const SOCIETY_ARTIFACTS_PATH = "/agent-society/artifacts";
 /** 错误码 → HTTP 状态：输入错 400、权限不够 403、不存在 404、冲突 409，其余（含存储损坏）500。 */
 function errorStatus(error) {
 	if (error instanceof SocietyError) switch (error.code) {
@@ -1016,7 +970,12 @@ function registerSocietyRoutes(ctx, deps) {
 			});
 		}, `dsh-agent-society: GET ${path}`);
 	};
-	handle(SOCIETY_TASKS_PATH, async () => JSON.stringify({ tasks: await deps.tasks.list() }));
+	handle(SOCIETY_WORKSPACES_PATH, async () => JSON.stringify({ workspaces: await deps.workspaces.list() }));
+	handle(SOCIETY_TEAM_PATH, async (request) => {
+		const rootSessionId = new URL(request.url ?? "/", "http://localhost").searchParams.get("rootSessionId");
+		if (rootSessionId !== null && rootSessionId.trim() !== "") return JSON.stringify({ members: await deps.team.listByWorkspace(rootSessionId.trim()) });
+		return JSON.stringify({ members: await deps.team.listAll() });
+	});
 	handle(SOCIETY_ROLES_PATH, async () => {
 		const [roles, problems] = await Promise.all([deps.roles.list(), deps.roles.problems()]);
 		return JSON.stringify({
@@ -1027,30 +986,6 @@ function registerSocietyRoutes(ctx, deps) {
 			})),
 			problems
 		});
-	});
-	handle(SOCIETY_AGENTS_PATH, async (request) => {
-		const taskId = new URL(request.url ?? "/", "http://localhost").searchParams.get("taskId");
-		if (taskId !== null && taskId !== "") {
-			const task = await deps.tasks.read(taskId);
-			return JSON.stringify({ agents: await deps.agents.listByTask(task.id) });
-		}
-		return JSON.stringify({ agents: await deps.agents.listAll() });
-	});
-	handle(SOCIETY_ARTIFACTS_PATH, async (request) => {
-		const taskId = new URL(request.url ?? "/", "http://localhost").searchParams.get("taskId");
-		if (taskId !== null && taskId !== "") {
-			const { artifacts, problems } = await deps.artifacts.list({ taskId });
-			return JSON.stringify({
-				artifacts: artifacts.map(projectArtifact),
-				problems
-			});
-		}
-		const all = [];
-		for (const task of await deps.tasks.list()) {
-			const { artifacts } = await deps.artifacts.list({ taskId: task.id });
-			for (const artifact of artifacts) all.push(projectArtifact(artifact));
-		}
-		return JSON.stringify({ artifacts: all });
 	});
 }
 
@@ -1068,10 +1003,9 @@ const Config = Schema.object({});
 function apply(ctx) {
 	try {
 		registerSocietyRoutes(ctx, {
-			tasks: ctx.agentSociety.tasks,
-			roles: ctx.agentSociety.roles,
-			agents: ctx.agentSociety.agents,
-			artifacts: ctx.agentSociety.artifacts
+			workspaces: ctx.agentSociety.workspaces,
+			team: ctx.agentSociety.team,
+			roles: ctx.agentSociety.roles
 		});
 	} catch (error) {
 		console.warn("[dsh-agent-society] UI 路由注册失败:", error instanceof Error ? error.message : String(error));
